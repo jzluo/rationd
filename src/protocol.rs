@@ -1,0 +1,482 @@
+use crate::config::ResolvedQos;
+use crate::sys::HardwareInfo;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead};
+
+/// Upper bound for a single newline-delimited JSON frame on daemon or RPC streams.
+pub const MAX_WIRE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a single newline-delimited line up to `max_bytes` bytes (excluding EOF).
+/// Returns `Ok(0)` on clean EOF and `Err(InvalidData)` if the line exceeds `max_bytes`.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len() + take > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("message exceeds maximum size of {max_bytes} bytes"),
+                ));
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if raw.len() + len > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        raw.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    let n = raw.len();
+    if n == 0 {
+        return Ok(0);
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}")))?;
+    *out = s;
+    Ok(n)
+}
+
+pub type JobId = u64;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Mode {
+    Shared {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<u32>,
+    },
+    Exclusive {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<u32>,
+    },
+}
+
+impl Mode {
+    pub fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive { .. })
+    }
+
+    pub fn display_short(self, effective_cpus: u32) -> String {
+        match self {
+            Self::Shared { .. } if effective_cpus > 0 => format!("shared({effective_cpus}c)"),
+            Self::Shared { .. } => "shared".to_string(),
+            Self::Exclusive { cpus: Some(_) } => format!("exclusive({effective_cpus}c)"),
+            Self::Exclusive { cpus: None } => "exclusive".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOrigin {
+    Lease,
+    Managed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn terminal_exit_code(self, exit_code: Option<i32>) -> i32 {
+        match self {
+            Self::Cancelled => 130,
+            Self::Failed => exit_code.unwrap_or(1),
+            _ => exit_code.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    #[default]
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: JobId,
+    pub mode: Mode,
+    pub effective_cpus: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned_cpus: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mem_mb: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<JobId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_any: Vec<JobId>,
+    pub priority: i32,
+    pub origin: JobOrigin,
+    pub state: JobState,
+    pub label: String,
+    pub cwd: String,
+    pub cmd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
+    pub submitted_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelling: bool,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub version: String,
+    pub daemon_pid: u32,
+    pub hostname: String,
+    pub allow_submit: bool,
+    pub paused: bool,
+    pub uptime_secs: u64,
+    pub idle_secs: u64,
+    pub max_cpus: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_cpus: Option<u32>,
+    pub used_cpus: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mem_mb: Option<u64>,
+    pub used_mem_mb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_locks: Vec<(String, JobId)>,
+    pub exclusive_active: Option<JobId>,
+    pub shared_qos: ResolvedQos,
+    pub hardware: HardwareInfo,
+    pub running: Vec<JobSummary>,
+    pub queued: Vec<JobSummary>,
+    pub recent: Vec<JobSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Ping {},
+    Status {},
+    Pause {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Resume {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    SetBudget {
+        max_cpus: Option<u32>,
+        max_mem_mb: Option<u64>,
+        #[serde(default)]
+        reset: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Clean {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Shutdown {
+        #[serde(default)]
+        force: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Acquire {
+        mode: Mode,
+        #[serde(default)]
+        priority: i32,
+        label: String,
+        cwd: String,
+        cmd: String,
+        client_pid: u32,
+        #[serde(default)]
+        mem_mb: u64,
+        #[serde(default)]
+        locks: Vec<String>,
+        #[serde(default)]
+        after: Vec<JobId>,
+        #[serde(default)]
+        after_any: Vec<JobId>,
+        time_limit_secs: Option<u64>,
+    },
+    RegisterPid {
+        child_pid: u32,
+    },
+    Release {
+        exit_code: Option<i32>,
+    },
+    Submit {
+        mode: Mode,
+        #[serde(default)]
+        priority: i32,
+        label: String,
+        cwd: String,
+        #[serde(default)]
+        argv: Vec<String>,
+        shell: Option<String>,
+        #[serde(default = "default_true")]
+        env_caps: bool,
+        #[serde(default)]
+        mem_mb: u64,
+        #[serde(default)]
+        locks: Vec<String>,
+        #[serde(default)]
+        after: Vec<JobId>,
+        #[serde(default)]
+        after_any: Vec<JobId>,
+        time_limit_secs: Option<u64>,
+        /// The submitter's full environment; the daemon's own is used when absent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+        /// Variables set on top of the job's environment.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        set_env: BTreeMap<String, String>,
+    },
+    Wait {
+        job_id: JobId,
+        timeout_secs: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiter: Option<JobId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Logs {
+        job_id: JobId,
+        #[serde(default)]
+        stream: LogStream,
+        tail_lines: Option<usize>,
+        max_bytes: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Follow {
+        job_id: JobId,
+        #[serde(default)]
+        stream: LogStream,
+        tail_lines: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiter: Option<JobId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+    Cancel {
+        job_id: JobId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_token: Option<String>,
+    },
+}
+
+impl Request {
+    /// Attach the local daemon's lease-only admin token to administrative requests when present.
+    pub fn attach_admin_token(&mut self, token: Option<String>) {
+        let Some(tok) = token else {
+            return;
+        };
+        match self {
+            Self::Pause { admin_token }
+            | Self::Resume { admin_token }
+            | Self::SetBudget { admin_token, .. }
+            | Self::Clean { admin_token }
+            | Self::Shutdown { admin_token, .. }
+            | Self::Wait { admin_token, .. }
+            | Self::Logs { admin_token, .. }
+            | Self::Follow { admin_token, .. }
+            | Self::Cancel { admin_token, .. }
+                if admin_token.is_none() =>
+            {
+                *admin_token = Some(tok);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOptions {
+    pub mode: Mode,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default = "default_true")]
+    pub env_caps: bool,
+    #[serde(default)]
+    pub mem_mb: u64,
+    #[serde(default)]
+    pub locks: Vec<String>,
+    #[serde(default)]
+    pub after: Vec<JobId>,
+    #[serde(default)]
+    pub after_any: Vec<JobId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_limit_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wait_secs: Option<u64>,
+    #[serde(default)]
+    pub quiet: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_env: BTreeMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Pong {
+        version: String,
+        pid: u32,
+        allow_submit: bool,
+    },
+    Status(StatusSnapshot),
+    Queued {
+        job_id: JobId,
+        position: usize,
+        waiting_on: Option<String>,
+    },
+    Granted {
+        job_id: JobId,
+        effective_cpus: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assigned_cpus: Vec<u32>,
+        qos: ResolvedQos,
+        #[serde(default, skip_serializing_if = "is_false")]
+        explicit_cpu_cap: bool,
+    },
+    Submitted {
+        job_id: JobId,
+        state: JobState,
+        position: Option<usize>,
+    },
+    WaitResult {
+        finished: bool,
+        job: JobSummary,
+        stdout_tail: String,
+        stderr_tail: String,
+    },
+    LogsResult {
+        job_id: JobId,
+        stdout: String,
+        stderr: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stdout_total_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stderr_total_bytes: Option<u64>,
+    },
+    LogChunk {
+        stream: LogStream,
+        data: String,
+    },
+    LogEof {
+        job_id: JobId,
+        state: JobState,
+        exit_code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_reason: Option<String>,
+    },
+    Cancelled {
+        job_id: JobId,
+        reason: String,
+    },
+    /// Sent by an idle-exiting daemon to backlog connections accepted after socket unlink
+    /// so clients retry cleanly onto a fresh daemon without risking duplicate side effects.
+    Retry,
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn requests_keep_their_wire_format_and_reject_unknown_fields() {
+        assert_eq!(
+            serde_json::to_string(&Request::Status {}).unwrap(),
+            r#"{"op":"status"}"#
+        );
+        for json in [r#"{"op":"status"}"#, r#"{"op":"cancel","job_id":1}"#] {
+            serde_json::from_str::<Request>(json).unwrap();
+        }
+        for json in [
+            r#"{"op":"status","future":1}"#,
+            r#"{"op":"cancel","job_id":1,"future":1}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
+        }
+    }
+}

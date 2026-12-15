@@ -1,0 +1,524 @@
+use crate::config::{self, ResolvedQos};
+use crate::cpuset;
+use crate::protocol::{JobId, Mode};
+use crate::sys::{self, ForegroundSignalGuard, TtyForegroundGuard};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+pub const THREAD_ENV_VARS: &[&str] = &[
+    "CARGO_BUILD_JOBS",
+    "RUST_TEST_THREADS",
+    "NEXTEST_TEST_THREADS",
+    "GOMAXPROCS",
+    "CMAKE_BUILD_PARALLEL_LEVEL",
+    "RAYON_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+    "TOKIO_WORKER_THREADS",
+];
+
+pub struct SpawnSpec<'a> {
+    pub job_id: Option<JobId>,
+    pub mode: Mode,
+    pub effective_cpus: u32,
+    pub explicit_cpu_cap: bool,
+    pub host_total_cpus: u32,
+    pub assigned_cpus: &'a [u32],
+    pub mem_mb: u64,
+    pub qos: ResolvedQos,
+    pub env_caps: bool,
+    pub cwd: Option<&'a Path>,
+    pub argv: &'a [String],
+    pub shell: Option<&'a str>,
+    pub env: Option<&'a BTreeMap<String, String>>,
+    pub set_env: &'a BTreeMap<String, String>,
+}
+
+pub fn collect_process_env() -> BTreeMap<String, String> {
+    // Drop inherited thread caps when submitting from inside another job so the new job's
+    // own CPU budget applies instead of clamping to the parent's cap.
+    let strip_thread_caps = config::env_is_truthy("RATION_HELD");
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !strip_thread_caps || !THREAD_ENV_VARS.contains(&k.as_str()))
+        .collect()
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if s == "~" {
+        return config::home_dir();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return config::home_dir().join(rest);
+    }
+    path.to_path_buf()
+}
+
+pub fn resolve_submit_cwd(raw: Option<&str>) -> Result<String, String> {
+    let cwd_err = |e| format!("could not determine current working directory: {e} (pass --cwd)");
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            let expanded = expand_tilde(Path::new(c));
+            let abs = if expanded.is_relative() {
+                let base = std::env::current_dir().map_err(cwd_err)?;
+                config::absolutize_path(base.join(expanded))
+            } else {
+                config::absolutize_path(expanded)
+            };
+            Ok(abs.display().to_string())
+        }
+        None => std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .map_err(cwd_err),
+    }
+}
+
+fn resolve_bash(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> String {
+    let path_val = set_env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| env.and_then(|e| e.get("PATH").map(OsString::from)))
+        .or_else(|| std::env::var_os("PATH"));
+    if let Some(paths) = path_val {
+        for dir in std::env::split_paths(&paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join("bash");
+            if sys::is_executable(&cand) {
+                return cand.display().to_string();
+            }
+        }
+    }
+    if Path::new("/bin/bash").exists() {
+        "/bin/bash".to_string()
+    } else {
+        "/bin/sh".to_string()
+    }
+}
+
+fn resolve_program_and_args(
+    argv: &[String],
+    shell: Option<&str>,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> io::Result<(String, Vec<String>)> {
+    if let Some(script) = shell {
+        let shell_bin = resolve_bash(env, set_env);
+        Ok((shell_bin, vec!["-c".to_string(), script.to_string()]))
+    } else if let Some((first, rest)) = argv.split_first() {
+        Ok((first.clone(), rest.to_vec()))
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"))
+    }
+}
+
+fn has_shell_operators(prog: &str) -> bool {
+    prog.contains(|c: char| "&|;<>$".contains(c))
+}
+
+pub fn shell_snippet_hint(prog: &str) -> Option<&'static str> {
+    if has_shell_operators(prog) {
+        Some("to run a shell command string or pipeline, use --shell '<script>'")
+    } else if prog.chars().any(char::is_whitespace) {
+        Some("to run a command string, use --shell '<script>' or split arguments after --")
+    } else {
+        None
+    }
+}
+
+pub fn format_command_not_found(prog: &str) -> String {
+    match shell_snippet_hint(prog) {
+        Some(hint) => format!("command not found: '{prog}' ({hint})"),
+        None => format!("command not found: {prog}"),
+    }
+}
+
+pub fn format_spawn_error(prog: Option<&str>, is_shell: bool, err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::NotFound
+        && err.get_ref().is_none()
+        && !is_shell
+        && let Some(p) = prog
+        && let Some(hint) = shell_snippet_hint(p)
+    {
+        return format!("failed to execute '{p}': {err} ({hint})");
+    }
+    match prog {
+        Some(p) if !is_shell && err.get_ref().is_none() => {
+            format!("failed to execute '{p}': {err}")
+        }
+        _ => format!("failed to execute command: {err}"),
+    }
+}
+
+pub fn validate_cwd(dir: &Path) -> io::Result<PathBuf> {
+    let resolved = expand_tilde(dir);
+    let shown = || {
+        config::absolutize_path(resolved.clone())
+            .display()
+            .to_string()
+    };
+    match std::fs::metadata(&resolved) {
+        Ok(meta) if !meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!(
+                "working directory '{}' is not a directory (check --cwd)",
+                shown()
+            ),
+        )),
+        Ok(_) => {
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = std::ffi::CString::new(resolved.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "working directory contains NUL byte (check --cwd)",
+                )
+            })?;
+            if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+                let err = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot access working directory '{}': {err} (check --cwd)",
+                        shown()
+                    ),
+                ));
+            }
+            Ok(resolved)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "working directory '{}' does not exist (check --cwd)",
+                shown()
+            ),
+        )),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot access working directory '{}': {e} (check --cwd)",
+                shown()
+            ),
+        )),
+    }
+}
+
+pub fn command_exists(prog: &str, cwd: Option<&Path>, set_env: &BTreeMap<String, String>) -> bool {
+    if prog.is_empty() {
+        return false;
+    }
+    let base_dir = cwd.filter(|d| !d.as_os_str().is_empty()).map(expand_tilde);
+    let resolve_rel = |p: &Path| -> PathBuf {
+        match &base_dir {
+            Some(dir) => dir.join(p),
+            None => p.to_path_buf(),
+        }
+    };
+
+    if prog.contains('/') {
+        let p = Path::new(prog);
+        let cand = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            resolve_rel(p)
+        };
+        return sys::is_executable(&cand);
+    }
+
+    let path_val = set_env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let path_val = match path_val {
+        Some(v) if v.is_empty() => return false,
+        Some(v) => v,
+        None => OsString::from("/usr/bin:/bin"),
+    };
+
+    for dir in std::env::split_paths(&path_val) {
+        let cand = if dir.as_os_str().is_empty() {
+            resolve_rel(Path::new(prog))
+        } else if dir.is_relative() {
+            resolve_rel(&dir).join(prog)
+        } else {
+            dir.join(prog)
+        };
+        if sys::is_executable(&cand) {
+            return true;
+        }
+    }
+    false
+}
+
+const COORDINATION_PATH_ENV_VARS: &[&str] = &[
+    "RATION_STATE_DIR",
+    "RATION_SOCKET",
+    "RATION_CONFIG",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
+fn apply_cwd_and_coordination_paths(
+    cmd: &mut Command,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let Some(dir) = cwd.filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    cmd.current_dir(validate_cwd(dir)?);
+    // Propagate absolutized relative coordination paths when `--cwd` changes directories so
+    // nested `ration` or `cargo` shim calls still find the same daemon.
+    for &var in COORDINATION_PATH_ENV_VARS {
+        if set_env.contains_key(var) {
+            continue;
+        }
+        let val = match env {
+            Some(env) => env.get(var).cloned(),
+            None => config::env_non_empty(var),
+        };
+        if let Some(v) = val
+            && !v.trim().is_empty()
+            && Path::new(v.trim()).is_relative()
+        {
+            cmd.env(var, config::absolutize_path(PathBuf::from(v.trim())));
+        }
+    }
+    Ok(())
+}
+
+fn build_command(spec: &SpawnSpec<'_>) -> io::Result<Command> {
+    let (inner_prog, inner_args) =
+        resolve_program_and_args(spec.argv, spec.shell, spec.env, spec.set_env)?;
+    let (mut cmd, min_nice) = wrap_with_qos(spec.qos, &inner_prog, &inner_args)?;
+
+    // The program is looked up in the job's PATH, since exec searches the child's environment.
+    if let Some(env) = spec.env {
+        cmd.env_clear();
+        cmd.envs(env);
+    }
+
+    // Never leak internal control vars or stale parent job vars into child commands.
+    cmd.env_remove("RATION_SHIM_PID");
+    cmd.env_remove("RATION_SHIM_DEPTH");
+    cmd.env_remove("RATION_CPU_LIST");
+    cmd.env_remove("RATION_MEM_MB");
+    cmd.env_remove("RATION_BYPASS");
+    cmd.env_remove("RATION_REMOTE_HOST");
+
+    apply_cwd_and_coordination_paths(&mut cmd, spec.cwd, spec.env, spec.set_env)?;
+    cmd.envs(spec.set_env);
+
+    if let Some(job_id) = spec.job_id {
+        cmd.env("RATION_HELD", "1");
+        cmd.env("RATION_JOB_ID", job_id.to_string());
+    } else {
+        cmd.env_remove("RATION_HELD");
+        cmd.env_remove("RATION_JOB_ID");
+    }
+    cmd.env(
+        "RATION_MODE",
+        if spec.mode.is_exclusive() {
+            "exclusive"
+        } else {
+            "shared"
+        },
+    );
+    let ration_cpus = if spec.effective_cpus > 0 {
+        spec.effective_cpus
+    } else if !spec.assigned_cpus.is_empty() {
+        spec.assigned_cpus.len() as u32
+    } else {
+        spec.host_total_cpus
+    };
+    cmd.env("RATION_CPUS", ration_cpus.to_string());
+    if !spec.assigned_cpus.is_empty() {
+        cmd.env(
+            "RATION_CPU_LIST",
+            cpuset::format_cpulist(spec.assigned_cpus),
+        );
+    }
+    if spec.mem_mb > 0 {
+        cmd.env("RATION_MEM_MB", spec.mem_mb.to_string());
+    }
+
+    let apply_thread_caps = spec.env_caps
+        && spec.effective_cpus > 0
+        && (spec.explicit_cpu_cap
+            || !spec.assigned_cpus.is_empty()
+            || spec.effective_cpus < spec.host_total_cpus);
+
+    if apply_thread_caps {
+        let cap = spec.effective_cpus;
+        for &var in THREAD_ENV_VARS {
+            // Respect explicit `--env` overrides rather than silently clobbering them.
+            if spec.set_env.contains_key(var) {
+                continue;
+            }
+            let existing = match spec.env {
+                Some(env) => env.get(var).cloned(),
+                None => std::env::var(var).ok(),
+            };
+            let target = existing
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v > 0 && v < cap)
+                .unwrap_or(cap);
+            cmd.env(var, target.to_string());
+        }
+    }
+
+    sys::configure_child_process(&mut cmd, spec.assigned_cpus, min_nice);
+    Ok(cmd)
+}
+
+fn wrap_with_qos(
+    qos: ResolvedQos,
+    prog: &str,
+    args: &[String],
+) -> io::Result<(Command, Option<i32>)> {
+    #[cfg(target_os = "macos")]
+    if matches!(qos, ResolvedQos::Background | ResolvedQos::Utility) {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map(|p| std::fs::canonicalize(&p).unwrap_or(p))?;
+        let mut c = Command::new(exe);
+        // Set arg0 so re-exec through a cargo shim symlink is not misclassified as the shim.
+        c.arg0("ration");
+        c.args(["_qos", qos.as_str(), "--", prog]);
+        c.args(args);
+        return Ok((c, None));
+    }
+
+    let mut c = Command::new(prog);
+    c.args(args);
+    let min_nice = match qos {
+        ResolvedQos::None => None,
+        _ => Some(10),
+    };
+    Ok((c, min_nice))
+}
+
+pub fn run_foreground<F>(spec: &SpawnSpec<'_>, on_spawn: F) -> io::Result<i32>
+where
+    F: FnOnce(u32),
+{
+    let cmd = build_command(spec)?;
+    run_foreground_cmd(cmd, on_spawn)
+}
+
+/// Run a nested foreground command in the caller's process group without modifying inherited
+/// `RATION_*` variables or QoS, so cancelling the enclosing ration job terminates it too.
+pub fn run_foreground_nested(
+    cwd: Option<&Path>,
+    argv: &[String],
+    shell: Option<&str>,
+    set_env: &BTreeMap<String, String>,
+) -> io::Result<i32> {
+    let (prog, args) = resolve_program_and_args(argv, shell, None, set_env)?;
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    apply_cwd_and_coordination_paths(&mut cmd, cwd, None, set_env)?;
+    cmd.envs(set_env);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let guard = ForegroundSignalGuard::install_before_spawn();
+    let mut child = cmd.spawn()?;
+    guard.attach_shared_pgrp_pid(child.id());
+    let status = child.wait()?;
+    let code = status_to_code(status);
+    if let Some(sig) = ForegroundSignalGuard::received_signal()
+        && code == 0
+    {
+        return Ok(128 + sig);
+    }
+    Ok(code)
+}
+
+fn run_foreground_cmd<F>(mut cmd: Command, on_spawn: F) -> io::Result<i32>
+where
+    F: FnOnce(u32),
+{
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    // Install signal handlers before spawn so a signal during spawn cannot orphan the child.
+    let guard = ForegroundSignalGuard::install_before_spawn();
+    let mut tty = TtyForegroundGuard::install(&mut cmd);
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    guard.attach_child(pid);
+    on_spawn(pid);
+
+    let (status, tty_killed) = match &mut tty {
+        Some(tty) => (tty.wait_child(pid)?, false),
+        None => sys::wait_child_without_tty(pid)?,
+    };
+
+    // A signalled job holds its lease until its whole process group is gone, so the slots and
+    // locks aren't handed to the next job while descendants are still shutting down.
+    if tty_killed
+        || ForegroundSignalGuard::received_signal().is_some()
+        || matches!(
+            status.signal(),
+            Some(libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
+        )
+    {
+        sys::wait_pgrp_gone(pid, Duration::from_millis(3200));
+    }
+
+    let code = status_to_code(status);
+
+    if let Some(sig) = ForegroundSignalGuard::received_signal()
+        && code == 0
+    {
+        return Ok(128 + sig);
+    }
+    if tty_killed && code == 0 {
+        return Ok(128 + libc::SIGTERM);
+    }
+    Ok(code)
+}
+
+pub fn spawn_managed(
+    spec: &SpawnSpec<'_>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> io::Result<Child> {
+    let out_file = sys::create_private_file(stdout_path, false)?;
+    let err_file = sys::create_private_file(stderr_path, false)?;
+
+    let mut cmd = build_command(spec)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+
+    cmd.spawn()
+}
+
+pub fn status_to_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}

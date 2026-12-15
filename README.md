@@ -1,0 +1,133 @@
+# rationd
+
+`rationd` is a lightweight job queue for local machines and remote SSH hosts, installed as the `ration` CLI. It schedules jobs within CPU and memory budgets and coordinates named locks so that parallel work doesn't overload your machines.
+
+## Install
+
+Requires macOS or Linux.
+
+```bash
+cargo install rationd
+# Or build from source:
+cargo install --path .
+```
+
+For managing jobs on remote hosts, install `ration` on the remote hosts as well.
+
+## Usage
+
+```bash
+# Queue a job using the full CPU budget at lower OS priority
+ration -- cargo test
+
+# Reserve 4 CPUs and 8 GB of memory. Waits in the queue if the budget is full
+ration -c 4 --mem 8G -- pytest -n 4
+
+# Exit if queued longer than 5 minutes, or cancel if runtime exceeds 1 hour
+ration --max-wait 5m --time-limit 1h -- cargo test
+
+# Serialize access to a named resource like "gpu0"
+ration -c 4 --lock gpu0 -- python3 train.py
+
+# Wait for running jobs to finish, then run alone (e.g. for benchmarks)
+ration --exclusive -- python3 bench.py
+```
+
+### Remote and background pipelines
+
+Use `-H` to run commands on a remote SSH host. Jobs started with `submit` run in the daemon and survive SSH disconnects:
+
+```bash
+# Run a command on a remote SSH host
+ration -H devbox -c 8 -- cargo test
+
+# Submit background jobs and chain them with --after
+BUILD=$(ration -H devbox submit --id-only -- cargo build --release)
+BENCH=$(ration -H devbox submit --exclusive --after "$BUILD" --id-only -- python3 bench.py)
+ration -H devbox follow "$BENCH"
+```
+
+Pass environment variables to local or remote jobs with `--env`. On remote hosts, values are sent via SSH stdin so that secrets aren't visible in process lists:
+
+```bash
+ration -H gpu-box submit --env CUDA_VISIBLE_DEVICES=1 -- python3 train.py
+ration -H gpu-box submit --env WANDB_API_KEY -- python3 train.py   # Forward from local env
+```
+
+### Status and live control
+
+```bash
+ration status --all -w         # Watch all local and remote hosts
+ration pause                   # Hold the queue. Running jobs keep going
+ration resume                  # Resume the queue
+ration budget -c 4 --mem 32G   # Set and save the CPU and memory budget 
+ration budget --reset          # Reset the saved budget to host defaults
+ration clean                   # Delete recent history and old submitted job logs
+```
+
+Run `ration --help` or `ration <subcommand> --help` for all flags.
+
+## How it works
+
+- **One queue per host.** Shared jobs run in parallel if their CPU, memory, and lock requests fit within the budget; otherwise, they wait in the queue. Jobs that omit `-c` reserve the full CPU budget (`max_cpus`) unless `default_cpus` is set (pass `-c 0` to skip CPU reservation). `--exclusive` jobs wait for all active jobs to finish, hold back new jobs, and run alone at normal priority.
+- **On-demand daemon.** No background service to install: the first job starts the daemon automatically (`ration status` stays read-only), and it exits after a 10-minute idle period. Jobs that crash or get `SIGKILL` still release their slots.
+- **OS priority and pinning.** Shared jobs run at lower priority (`utility` QoS on macOS, `nice` 10 on Linux), whereas `--exclusive` jobs run at normal priority. On Linux, `ration` respects container limits and can pin jobs to a configured `cpu_pool`.
+- **Job environment.** When a job is CPU-capped (via `-c`, `default_cpus`, a lowered `max_cpus` budget, or `cpu_pool`), `ration` sets common thread-count variables (`CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`, etc.). It also exports `RATION_CPUS`, `RATION_MODE`, and `RATION_JOB_ID` (as well as `RATION_MEM_MB` and `RATION_CPU_LIST` when applicable) for tools that take CLI flags instead (e.g. `ration --shell 'pytest -n "$RATION_CPUS"'`).
+
+## Cargo shim
+
+Install the optional `cargo` shim to route `cargo build`, `test`, `check`, and `clippy` through `ration` automatically (and run `cargo bench` as `--exclusive`):
+
+```bash
+ration shim install cargo      # symlink ~/.local/bin/cargo to ration
+ration shim status cargo
+ration shim uninstall cargo
+```
+
+Put `~/.local/bin` before `~/.cargo/bin` in `$PATH`. Fast commands (`metadata`, `fmt`, `run`) skip scheduling. Set `RATION_BYPASS=1` to bypass the shim for one command or for tools like rust-analyzer.
+
+## Configuration
+
+Edit the config at `~/.config/rationd/config.json`. Every field is optional: by default `ration` uses all detected CPUs and memory, so lower `max_cpus` or `max_mem` (here or with `ration budget`) if you want to leave some headroom. Run `ration config` to inspect the active settings.
+
+```json
+{
+  "max_cpus": 12,
+  "max_mem": "48G",
+  "shared_qos": "auto",
+  "idle_secs": 600,
+  "hosts": {
+    "devbox": {
+      "ssh_target": "devbox",
+      "ration_bin": "ration",
+      "ssh_args": ["-p", "2222"]
+    }
+  }
+}
+```
+
+`shared_qos` accepts `"auto"` (default), `"background"`, or `"none"`. You can also set `"default_cpus": <n_cpus>` to change the CPU reservation for shared jobs that omit `-c` (defaults to `max_cpus`; set `0` to skip CPU reservation), and `cpu_pool` (e.g. `"cpu_pool": "0-63"`) on Linux to pin jobs to cores within that range. `rationd` automatically keeps each job's cores on the same L3 cache when they fit, spreads separate jobs across caches, and prefers physical cores over SMT/hyperthread siblings. `-H` works with any SSH alias from `~/.ssh/config`; adding entries under `hosts` is only needed for `ration status --all` or custom `ration_bin` / `ssh_args`.
+
+On macOS, runtime files (socket, lock, logs, and history) are stored in `~/.cache/rationd`. On Linux, the socket and lock are kept in `/tmp/rationd-<uid>/`, and logs and history in `~/.local/state/rationd/<hostname>`. Override these paths with `RATION_STATE_DIR` or `RATION_SOCKET`.
+
+## Coding agents
+
+Add this snippet to your `AGENTS.md` or `CLAUDE.md`:
+
+```markdown
+## Local and remote job coordination with `ration`
+- Run heavy builds, tests, and compilers with `ration -- <cmd>` (pass `-c <n_cpus>` to run jobs in parallel, `--shell 'pytest -n "$RATION_CPUS"'` for explicit thread flags or compound commands, and `--exclusive` for benchmarks/profilers).
+- For long jobs or pipelines, use `ration submit --id-only -- <cmd>` (chain with `--after <job_id>`), then `ration wait` or `ration logs`; reserve RAM with `--mem 16G` and shared resources with `--lock <name>`.
+- For remote compute, use `ration -H <host>` instead of raw `ssh` (pass `--cwd <dir>` and keep the same `-H <host>` on `wait`/`logs`/`cancel`/`--after`), and check `ration status --all` before starting long jobs.
+- Do not run `ration budget`, `pause`, `daemon stop`, or cancel jobs you didn't start unless asked — other sessions share the queue.
+```
+
+## Caveats
+
+- **Budgets are cooperative.** `ration` only coordinates commands run through it. `--mem` gates whether a job can start without capping its runtime allocations, and CPU limits rely on thread-count environment variables unless you set `cpu_pool` on Linux. On systemd Linux, you can enforce a hard memory cap by wrapping the command in a user cgroup scope: `ration --mem 8G -- systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- <cmd>`.
+- **Submitted jobs run outside caller sandboxes.** Foreground `ration -- <cmd>` stays in the caller's process tree, while `ration submit` spawns jobs from the daemon. For sandboxed agents, start the daemon in lease-only mode (`ration daemon --lease-only` or `"allow_submit": false` in config) so it refuses to spawn commands. Expose only the socket file to the sandbox, not the state directory holding `admin.token` (which authorizes control commands).
+- **Daemons are per user.** Separate users on the same host don't share a queue. On a shared Linux box, split `max_mem` and assign each user a distinct `cpu_pool` range aligned to socket or L3 cache boundaries, keeping SMT siblings together (check with `lscpu -e=CPU,CORE,SOCKET,CACHE`).
+
+## License
+
+Apache-2.0

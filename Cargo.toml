@@ -1,0 +1,26 @@
+[package]
+name = "rationd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Lightweight job queue and resource scheduler"
+license = "Apache-2.0"
+repository = "https://github.com/jzluo/rationd"
+readme = "README.md"
+keywords = ["scheduler", "queue", "ssh", "job-queue", "cpu"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/"]
+
+[[bin]]
+name = "ration"
+path = "src/main.rs"
+
+[dependencies]
+lexopt = "0.3"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
