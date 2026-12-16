@@ -120,17 +120,38 @@ struct Pty {
 impl Pty {
     /// Spawn `cmd` as the session leader of a new pseudo-terminal.
     fn spawn(cmd: &mut Command) -> (std::process::Child, Self) {
+        Self::spawn_with_winsize(cmd, None)
+    }
+
+    /// Spawn `cmd` on a pseudo-terminal initialized with a non-zero window size.
+    fn spawn_sized(cmd: &mut Command, rows: u16, cols: u16) -> (std::process::Child, Self) {
+        Self::spawn_with_winsize(cmd, Some((rows, cols)))
+    }
+
+    fn spawn_with_winsize(
+        cmd: &mut Command,
+        size: Option<(u16, u16)>,
+    ) -> (std::process::Child, Self) {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
 
         let (mut master, mut slave) = (0, 0);
+        let mut ws = size.map(|(ws_row, ws_col)| libc::winsize {
+            ws_row,
+            ws_col,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        });
+        let winp = ws
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |w| w as *mut libc::winsize);
         unsafe {
             let rc = libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                winp,
             );
             assert_eq!(rc, 0, "openpty failed");
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);

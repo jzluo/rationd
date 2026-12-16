@@ -24,7 +24,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,7 +127,8 @@ fn run_cli(args: &[String]) -> i32 {
         return cmd_internal_remote_run(&EffectiveConfig::load());
     }
     if args[0] == "_rpc" {
-        return cmd_internal_rpc(&EffectiveConfig::load());
+        let persistent = args.iter().skip(1).any(|a| a == "--persistent");
+        return cmd_internal_rpc(EffectiveConfig::load(), persistent);
     }
 
     match dispatch_cli(args) {
@@ -1423,12 +1424,12 @@ fn fetch_status(cfg: &EffectiveConfig, host: Option<&str>, all: bool) -> HostSta
         return client::status_all_hosts(cfg);
     }
     let result = if client::is_local_host(host) {
-        client::status_local_no_autostart(cfg)
+        client::status_local_no_autostart(cfg, None)
     } else {
         match client::send_to_host(cfg, host, &Request::Status {}) {
             Ok(Response::Status(snap)) => Ok(snap),
             Ok(Response::Error { message }) => Err(message),
-            Ok(other) => Err(format!("unexpected response: {other:?}")),
+            Ok(_) => Err("unexpected response from remote host".to_string()),
             Err(e) => Err(e),
         }
     };
@@ -1448,69 +1449,455 @@ fn format_statuses(statuses: &HostStatuses, term: Option<(usize, usize)>) -> Str
         }
         match result {
             Ok(snap) => status::render_status(&mut out, host, snap, now, opts),
-            Err(e) => status::render_unreachable(&mut out, host, e, opts),
+            Err(err) => status::render_unreachable(&mut out, host, err, opts),
         }
     }
     out
 }
 
-fn watch_status(cfg: EffectiveConfig, host: Option<String>, all: bool, interval: f64) -> i32 {
-    if status::terminal_size().is_none() {
-        return run_watch_loop(cfg, host, all, interval, None);
-    }
-    sys::install_shutdown_signal_handlers();
-    sys::ignore_terminal_suspend();
-    let keys = sys::KeyInput::open();
-    out_print!("{}", status::ENTER_WATCH_SCREEN);
-    let code = run_watch_loop(cfg, host, all, interval, keys.as_ref());
-    out_print!("{}", status::LEAVE_WATCH_SCREEN);
-    code
+const WATCH_LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCH_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const WATCH_BACKOFF_MIN_SECS: f64 = 2.0;
+const WATCH_BACKOFF_MAX_SECS: f64 = 60.0;
+const WATCH_LEGACY_MIN_INTERVAL_SECS: f64 = 15.0;
+const WATCH_LEGACY_NOTE: &str = "legacy SSH polling (min 15s; upgrade remote ration to reuse SSH)";
+const WATCH_STABLE_SESSION_SECS: u64 = 30;
+const WATCH_FATAL_STOP_NOTE: &str =
+    "stopped retrying (check SSH auth/config or ration version and restart watch)";
+
+enum WatchHostState {
+    Connecting,
+    Ready {
+        snap: Box<StatusSnapshot>,
+        note: Option<&'static str>,
+    },
+    Error {
+        err: String,
+        note: Option<String>,
+        fatal: bool,
+    },
 }
 
-fn run_watch_loop(
-    cfg: EffectiveConfig,
-    host: Option<String>,
-    all: bool,
+struct WatchWorkers {
+    stop: Arc<client::StopToken>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for WatchWorkers {
+    fn drop(&mut self) {
+        self.stop.stop();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn format_watch_states(
+    states: &BTreeMap<String, WatchHostState>,
+    term: Option<(usize, usize)>,
+) -> String {
+    let opts = status::RenderOpts {
+        width: term.map(|(cols, _)| cols),
+        color: status::should_color(),
+    };
+    let now = sys::now_unix_secs();
+    let mut out = String::new();
+    for (idx, (host, state)) in states.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match state {
+            WatchHostState::Connecting => status::render_connecting(&mut out, host, opts),
+            WatchHostState::Ready { snap, note } => {
+                status::render_status(&mut out, host, snap, now, opts);
+                if let Some(note) = note {
+                    status::render_note(&mut out, note, opts);
+                }
+            }
+            WatchHostState::Error { err, note, .. } => {
+                status::render_unreachable(&mut out, host, err, opts);
+                if let Some(note) = note {
+                    status::render_note(&mut out, note, opts);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn next_watch_backoff(current: f64) -> f64 {
+    if current <= 0.0 {
+        WATCH_BACKOFF_MIN_SECS
+    } else {
+        (current * 2.0).min(WATCH_BACKOFF_MAX_SECS)
+    }
+}
+
+fn watch_local_worker(
+    cfg: Arc<EffectiveConfig>,
+    host: String,
+    interval: Duration,
+    stop: Arc<client::StopToken>,
+    tx: mpsc::SyncSender<(String, WatchHostState)>,
+) {
+    while !stop.is_stopped() {
+        let state = match client::status_local_no_autostart(&cfg, Some(WATCH_LOCAL_TIMEOUT)) {
+            Ok(snap) => WatchHostState::Ready {
+                snap: Box::new(snap),
+                note: None,
+            },
+            Err(err) => WatchHostState::Error {
+                err,
+                note: None,
+                fatal: false,
+            },
+        };
+        if tx.send((host.clone(), state)).is_err() || stop.wait_timeout(interval) {
+            break;
+        }
+    }
+}
+
+fn watch_remote_worker(
+    cfg: Arc<EffectiveConfig>,
+    host: String,
+    interval_secs: f64,
+    stop: Arc<client::StopToken>,
+    tx: mpsc::SyncSender<(String, WatchHostState)>,
+) {
+    let base_interval = Duration::from_secs_f64(interval_secs);
+    let legacy_interval =
+        Duration::from_secs_f64(interval_secs.max(WATCH_LEGACY_MIN_INTERVAL_SECS));
+    let mut backoff_secs = 0.0_f64;
+    let mut legacy = false;
+
+    let report_error = |err: client::RpcError, backoff: &mut f64, is_legacy: bool| -> bool {
+        match err {
+            client::RpcError::Cancelled => false,
+            client::RpcError::Fatal(err) => {
+                // Stop retrying permanent SSH auth/host-key/config/version errors for fail2ban safety.
+                let _ = tx.send((
+                    host.clone(),
+                    WatchHostState::Error {
+                        err,
+                        note: Some(WATCH_FATAL_STOP_NOTE.to_string()),
+                        fatal: true,
+                    },
+                ));
+                false
+            }
+            client::RpcError::Transient {
+                msg,
+                min_backoff_secs,
+            } => {
+                *backoff = next_watch_backoff(*backoff).max(min_backoff_secs);
+                let wait_secs = if is_legacy {
+                    (*backoff)
+                        .max(interval_secs)
+                        .max(WATCH_LEGACY_MIN_INTERVAL_SECS)
+                } else {
+                    *backoff
+                };
+                if tx
+                    .send((
+                        host.clone(),
+                        WatchHostState::Error {
+                            err: msg,
+                            note: Some(format!("retrying in {}s", wait_secs.ceil() as u64)),
+                            fatal: false,
+                        },
+                    ))
+                    .is_err()
+                {
+                    return false;
+                }
+                !stop.wait_timeout(Duration::from_secs_f64(wait_secs))
+            }
+        }
+    };
+
+    'connect: while !stop.is_stopped() {
+        let mut session = match client::RemoteRpcSession::connect(&cfg, &host) {
+            Ok(s) => s,
+            Err(err) => {
+                if !report_error(err, &mut backoff_secs, legacy) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        while !stop.is_stopped() {
+            match session.poll_status(WATCH_RPC_TIMEOUT, &stop) {
+                Ok(resp @ (Response::Status(_) | Response::Error { .. })) => {
+                    let reply_at = Instant::now();
+                    let is_persistent = session.is_persistent();
+                    // Require both reuse (>= 2 replies) and sustained uptime (>= 30s) before
+                    // resetting backoff so flapping short-lived sessions still escalate toward 60s.
+                    if !is_persistent
+                        || (session.responses_received() >= 2
+                            && session.connected_elapsed()
+                                >= Duration::from_secs(WATCH_STABLE_SESSION_SECS))
+                    {
+                        backoff_secs = 0.0;
+                    }
+                    legacy = !is_persistent;
+                    let state = match resp {
+                        Response::Status(snap) => WatchHostState::Ready {
+                            snap: Box::new(snap),
+                            note: legacy.then_some(WATCH_LEGACY_NOTE),
+                        },
+                        Response::Error { message } => WatchHostState::Error {
+                            err: message,
+                            note: None,
+                            fatal: false,
+                        },
+                        _ => unreachable!(),
+                    };
+                    if tx.send((host.clone(), state)).is_err() {
+                        break 'connect;
+                    }
+                    if legacy {
+                        session.close(Duration::from_secs(2), Some(&stop));
+                        if let Some(rem) = legacy_interval.checked_sub(reply_at.elapsed())
+                            && stop.wait_timeout(rem)
+                        {
+                            break 'connect;
+                        }
+                        continue 'connect;
+                    }
+                    if stop.wait_timeout(base_interval) {
+                        break 'connect;
+                    }
+                }
+                Ok(_) => {
+                    session.close(Duration::ZERO, None);
+                    let err = client::RpcError::Transient {
+                        msg: "unexpected response from remote host".to_string(),
+                        min_backoff_secs: 0.0,
+                    };
+                    if !report_error(err, &mut backoff_secs, legacy) {
+                        break 'connect;
+                    }
+                    continue 'connect;
+                }
+                Err(err) => {
+                    drop(session);
+                    if !report_error(err, &mut backoff_secs, legacy) {
+                        break 'connect;
+                    }
+                    continue 'connect;
+                }
+            }
+        }
+    }
+}
+
+fn watch_signal_exit_code() -> i32 {
+    sys::shutdown_signal().map_or(130, |sig| 128 + sig)
+}
+
+fn write_watch_frame(rendered: &str) -> Result<(), i32> {
+    match sys::write_stdout_bounded(rendered.as_bytes(), true) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(watch_signal_exit_code()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(141),
+        Err(e) => {
+            eprintln!("[ration] error: stdout: {e}");
+            Err(1)
+        }
+    }
+}
+
+fn drain_watch_updates(
+    states: &mut BTreeMap<String, WatchHostState>,
+    rx: &mpsc::Receiver<(String, WatchHostState)>,
+    wait: Duration,
+) -> Result<bool, ()> {
+    match rx.recv_timeout(wait) {
+        Ok((host, state)) => {
+            states.insert(host, state);
+            while let Ok((host, state)) = rx.try_recv() {
+                states.insert(host, state);
+            }
+            Ok(true)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+    }
+}
+
+fn all_hosts_fatal(states: &BTreeMap<String, WatchHostState>) -> bool {
+    states
+        .values()
+        .all(|st| matches!(st, WatchHostState::Error { fatal: true, .. }))
+}
+
+fn watch_status(cfg: EffectiveConfig, host: Option<String>, all: bool, interval: f64) -> i32 {
+    sys::install_watch_signal_handlers();
+    let initial_term = status::terminal_size();
+    let keys = if initial_term.is_some() {
+        sys::ignore_terminal_suspend();
+        let keys = sys::KeyInput::open();
+        if let Err(code) = write_watch_frame(status::ENTER_WATCH_SCREEN) {
+            return code;
+        }
+        keys
+    } else {
+        None
+    };
+
+    let cfg = Arc::new(cfg);
+    let host_names: Vec<String> = if all {
+        client::all_host_names(&cfg)
+    } else {
+        vec![host.unwrap_or_else(|| "local".to_string())]
+    };
+
+    let cap = (host_names.len() * 4).max(16);
+    let (tx, rx) = mpsc::sync_channel::<(String, WatchHostState)>(cap);
+    let stop = Arc::new(client::StopToken::new());
+    let interval_dur = Duration::from_secs_f64(interval);
+    let mut remote_handles = Vec::new();
+
+    for name in &host_names {
+        let cfg_arc = Arc::clone(&cfg);
+        let stop_arc = Arc::clone(&stop);
+        let tx_clone = tx.clone();
+        let host_name = name.clone();
+        if client::is_local_host(Some(name.as_str())) {
+            // Leave the local worker detached so quitting watch never hangs behind a wedged daemon.
+            thread::spawn(move || {
+                watch_local_worker(cfg_arc, host_name, interval_dur, stop_arc, tx_clone);
+            });
+        } else {
+            remote_handles.push(thread::spawn(move || {
+                watch_remote_worker(cfg_arc, host_name, interval, stop_arc, tx_clone);
+            }));
+        }
+    }
+    drop(tx);
+    let _workers = WatchWorkers {
+        stop,
+        handles: remote_handles,
+    };
+
+    let mut states: BTreeMap<String, WatchHostState> = host_names
+        .into_iter()
+        .map(|h| (h, WatchHostState::Connecting))
+        .collect();
+
+    if let Some(term) = initial_term {
+        let code = run_watch_tty(&mut states, rx, interval, term, keys.as_ref());
+        let _ = sys::write_stdout_bounded(status::LEAVE_WATCH_SCREEN.as_bytes(), false);
+        drop(keys);
+        code
+    } else {
+        run_watch_non_tty(&mut states, rx, interval, interval_dur)
+    }
+}
+
+fn run_watch_tty(
+    states: &mut BTreeMap<String, WatchHostState>,
+    rx: mpsc::Receiver<(String, WatchHostState)>,
     interval: f64,
+    initial_term: (usize, usize),
     keys: Option<&sys::KeyInput>,
 ) -> i32 {
     const POLL_INTERVAL: Duration = Duration::from_millis(15);
+    let started = Instant::now();
+    let mut drawn = false;
+    let mut drawn_size = initial_term;
 
-    // Fetch on a separate thread so a slow SSH poll doesn't delay resize redraws or quitting.
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        while sender
-            .send(fetch_status(&cfg, host.as_deref(), all))
-            .is_ok()
-        {
-            thread::sleep(Duration::from_secs_f64(interval));
-        }
-    });
-
-    let mut statuses: Option<HostStatuses> = None;
-    let mut drawn_size = None;
     while !sys::shutdown_signal_received() {
-        if keys.is_some_and(|keys| keys.pressed(b'q')) {
+        if keys.is_some_and(|k| k.pressed(b'q')) {
             return 0;
         }
-        match receiver.recv_timeout(POLL_INTERVAL) {
-            Ok(latest) => statuses = Some(latest),
-            Err(RecvTimeoutError::Timeout) if status::terminal_size() != drawn_size => {}
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return 1,
+        let updated = match drain_watch_updates(states, &rx, POLL_INTERVAL) {
+            Ok(u) => u,
+            Err(()) => {
+                thread::sleep(POLL_INTERVAL);
+                false
+            }
+        };
+        if sys::shutdown_signal_received() {
+            break;
         }
-        if let Some(statuses) = &statuses {
-            let term = status::terminal_size();
-            let frame = format_statuses(statuses, term);
-            let color = status::should_color();
-            out_print!(
-                "{}",
-                status::format_watch_frame(&frame, interval, term, color)
-            );
+        let term = status::terminal_size().unwrap_or(drawn_size);
+        let should_draw = updated
+            || (drawn && term != drawn_size)
+            || (!drawn && started.elapsed() >= Duration::from_millis(50));
+        if should_draw {
+            let frame = format_watch_states(states, Some(term));
+            let out =
+                status::format_watch_frame(&frame, interval, Some(term), status::should_color());
+            if let Err(code) = write_watch_frame(&out) {
+                return code;
+            }
+            drawn = true;
             drawn_size = term;
         }
     }
-    130
+    watch_signal_exit_code()
+}
+
+fn run_watch_non_tty(
+    states: &mut BTreeMap<String, WatchHostState>,
+    rx: mpsc::Receiver<(String, WatchHostState)>,
+    interval: f64,
+    interval_dur: Duration,
+) -> i32 {
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    // Wait until every host reports its initial status or error before printing frame #1.
+    while states
+        .values()
+        .any(|st| matches!(st, WatchHostState::Connecting))
+    {
+        if sys::shutdown_signal_received() {
+            return watch_signal_exit_code();
+        }
+        if drain_watch_updates(states, &rx, POLL_INTERVAL).is_err() {
+            break;
+        }
+    }
+
+    loop {
+        if sys::shutdown_signal_received() {
+            return watch_signal_exit_code();
+        }
+        let frame = format_watch_states(states, None);
+        let out = status::format_watch_frame(&frame, interval, None, status::should_color());
+        if let Err(code) = write_watch_frame(&out) {
+            return code;
+        }
+        if all_hosts_fatal(states) {
+            return 1;
+        }
+
+        let next_print = Instant::now() + interval_dur;
+        let mut updated = false;
+        loop {
+            if sys::shutdown_signal_received() {
+                return watch_signal_exit_code();
+            }
+            let rem = next_print.saturating_duration_since(Instant::now());
+            if rem.is_zero() && updated {
+                break;
+            }
+            let wait = if rem.is_zero() {
+                POLL_INTERVAL
+            } else {
+                rem.min(POLL_INTERVAL)
+            };
+            match drain_watch_updates(states, &rx, wait) {
+                Ok(true) => updated = true,
+                Ok(false) => {}
+                Err(()) if updated => break,
+                Err(()) => return if all_hosts_fatal(states) { 1 } else { 0 },
+            }
+        }
+    }
 }
 
 const HELP_PAUSE: &str = "\
@@ -1837,62 +2224,94 @@ fn cmd_internal_remote_run(cfg: &EffectiveConfig) -> i32 {
     }
 }
 
-fn cmd_internal_rpc(cfg: &EffectiveConfig) -> i32 {
+fn cmd_internal_rpc(cfg: EffectiveConfig, persistent: bool) -> i32 {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
+    let mut stdout = io::stdout().lock();
     let mut line = String::new();
-    if let Err(e) = read_bounded_line(&mut reader, &mut line, MAX_WIRE_LINE_BYTES) {
-        let resp = Response::Error {
-            message: format!("failed to read rpc request: {e}"),
+    let mut handled = 0u64;
+
+    let mut write_resp = |resp: &Response, first_reply: bool| -> bool {
+        let json = serde_json::to_string(resp).unwrap();
+        let res = if first_reply && persistent {
+            writeln!(stdout, "\n{}\n{json}", client::PERSISTENT_RPC_MARKER)
+        } else if first_reply {
+            writeln!(stdout, "\n{json}")
+        } else {
+            writeln!(stdout, "{json}")
         };
-        let _ = writeln!(io::stdout(), "{}", serde_json::to_string(&resp).unwrap());
-        return 1;
-    }
-
-    let mut req: Request = match serde_json::from_str(line.trim()) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = Response::Error {
-                message: format!("invalid rpc request json: {e}"),
-            };
-            let _ = writeln!(io::stdout(), "{}", serde_json::to_string(&resp).unwrap());
-            return 1;
-        }
+        res.and_then(|()| stdout.flush()).is_ok()
     };
 
-    // A job submitted from another host runs with this ssh session's cwd and environment,
-    // whichever session happened to start the daemon.
-    let mut prepared = Ok(());
-    if let Request::Submit { cwd, env, .. } = &mut req {
-        prepared = runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
-        if env.is_none() {
-            *env = Some(runner::collect_process_env());
+    loop {
+        match read_bounded_line(&mut reader, &mut line, MAX_WIRE_LINE_BYTES) {
+            Ok(0) => return 0,
+            Ok(_) => {}
+            Err(e) => {
+                let resp = Response::Error {
+                    message: format!("failed to read rpc request: {e}"),
+                };
+                let _ = write_resp(&resp, handled == 0);
+                return 1;
+            }
         }
-    }
 
-    let resp = match req {
-        Request::Status {} => match client::status_local_no_autostart(cfg) {
-            Ok(snap) => Response::Status(snap),
-            Err(message) => Response::Error { message },
-        },
-        Request::SetBudget {
-            max_cpus,
-            max_mem_mb,
-            reset,
-            ..
-        } => match handle_budget_local(cfg, max_cpus, max_mem_mb, reset) {
-            Ok(message) => Response::Ok { message },
-            Err(message) => Response::Error { message },
-        },
-        other => match prepared.and_then(|()| client::send_local(cfg, &other)) {
+        let req: Request = match serde_json::from_str(line.trim()) {
             Ok(r) => r,
-            Err(message) => Response::Error { message },
-        },
-    };
+            Err(e) => {
+                let resp = Response::Error {
+                    message: format!("invalid rpc request json: {e}"),
+                };
+                let _ = write_resp(&resp, handled == 0);
+                return 1;
+            }
+        };
 
-    let _ = writeln!(io::stdout(), "{}", serde_json::to_string(&resp).unwrap());
-    let _ = io::stdout().flush();
-    0
+        let resp = match req {
+            Request::Status {} => {
+                match client::status_local_no_autostart(
+                    &cfg,
+                    persistent.then_some(WATCH_LOCAL_TIMEOUT),
+                ) {
+                    Ok(snap) => Response::Status(snap),
+                    Err(message) => Response::Error { message },
+                }
+            }
+            _ if persistent => Response::Error {
+                message: "persistent rpc only supports status requests".to_string(),
+            },
+            Request::SetBudget {
+                max_cpus,
+                max_mem_mb,
+                reset,
+                ..
+            } => match handle_budget_local(&cfg, max_cpus, max_mem_mb, reset) {
+                Ok(message) => Response::Ok { message },
+                Err(message) => Response::Error { message },
+            },
+            mut other => {
+                // A job submitted from another host runs with this ssh session's cwd and environment,
+                // whichever session happened to start the daemon.
+                let mut prepared = Ok(());
+                if let Request::Submit { cwd, env, .. } = &mut other {
+                    prepared = runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
+                    if env.is_none() {
+                        *env = Some(runner::collect_process_env());
+                    }
+                }
+                match prepared.and_then(|()| client::send_local(&cfg, &other)) {
+                    Ok(r) => r,
+                    Err(message) => Response::Error { message },
+                }
+            }
+        };
+
+        let ok = write_resp(&resp, handled == 0);
+        handled += 1;
+        if !ok || !persistent {
+            return 0;
+        }
+    }
 }
 
 fn print_global_help() {

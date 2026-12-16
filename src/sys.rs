@@ -12,7 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -1005,7 +1005,7 @@ pub fn signal_pid(pid: u32, sig: i32) {
     }
 }
 
-fn signal_pgrp(pid: u32, sig: i32) {
+pub fn signal_pgrp(pid: u32, sig: i32) {
     if is_safe_pgid(pid) {
         unsafe {
             libc::kill(-(pid as libc::pid_t), sig);
@@ -1074,29 +1074,154 @@ pub fn wait_pgrp_gone(pid: u32, timeout: Duration) {
     }
 }
 
-// Shutdown signal flag (shared by daemon and status --watch).
-
-static SHUTDOWN_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn shutdown_signal_handler(_sig: libc::c_int) {
-    SHUTDOWN_SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChildWaitState {
+    Running,
+    ExitedUnreaped,
+    Gone,
 }
 
-pub fn install_shutdown_signal_handlers() {
-    SHUTDOWN_SIGNAL_RECEIVED.store(false, Ordering::SeqCst);
+/// Inspect direct child `pid` without reaping it (`WNOWAIT`), so an exited zombie still pins
+/// `pid` in the process table while we signal its process group.
+pub fn child_wait_state(pid: u32) -> ChildWaitState {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc < 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            ChildWaitState::Gone
+        } else {
+            ChildWaitState::Running
+        };
+    }
+    if info.si_signo == libc::SIGCHLD {
+        ChildWaitState::ExitedUnreaped
+    } else {
+        ChildWaitState::Running
+    }
+}
+
+// Shutdown signal flag (shared by daemon and status --watch).
+
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn shutdown_signal_handler(sig: libc::c_int) {
+    let _ = SHUTDOWN_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+fn make_shutdown_sigaction() -> libc::sigaction {
     unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = shutdown_signal_handler as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = 0;
+        sa
+    }
+}
+
+pub fn install_shutdown_signal_handlers() {
+    SHUTDOWN_SIGNAL.store(0, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let sa = make_shutdown_sigaction();
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
 }
 
+/// Install shutdown handlers for `status -w` (including `SIGHUP`), preserving inherited
+/// `SIG_IGN` (e.g. `nohup`) and resetting `SIGCHLD` to `SIG_DFL` so `waitid`/`wait` work.
+pub fn install_watch_signal_handlers() {
+    SHUTDOWN_SIGNAL.store(0, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        let sa = make_shutdown_sigaction();
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
 pub fn shutdown_signal_received() -> bool {
-    SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst)
+    SHUTDOWN_SIGNAL.load(Ordering::SeqCst) != 0
+}
+
+pub fn shutdown_signal() -> Option<i32> {
+    let sig = SHUTDOWN_SIGNAL.load(Ordering::SeqCst);
+    (sig != 0).then_some(sig)
+}
+
+/// Write `buf` to stdout in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
+/// so a full pipe cannot hang shutdown. When `interruptible` is `true`, returns
+/// `ErrorKind::Interrupted` on a shutdown signal; otherwise gives up after 100ms total so
+/// terminal teardown cannot stall on a paused TTY.
+pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<()> {
+    const CHUNK: usize = 512;
+    let deadline = (!interruptible).then(|| Instant::now() + Duration::from_millis(100));
+    while !buf.is_empty() {
+        if interruptible && shutdown_signal_received() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let poll_ms = match deadline {
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(rem) => (rem.as_millis() as libc::c_int).max(1),
+                None => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+            },
+            None => 50,
+        };
+        let mut pfd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if prc == 0 {
+            if !interruptible {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            continue;
+        }
+        if prc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        // macOS returns POLLNVAL for `/dev/null`, so fall through to `write(2)`, which succeeds
+        // immediately on `/dev/null` and returns `EBADF` on a closed fd.
+        let n = buf.len().min(CHUNK);
+        let rc =
+            unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast::<libc::c_void>(), n) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "stdout write returned 0",
+            ));
+        }
+        buf = &buf[rc as usize..];
+    }
+    Ok(())
 }
 
 /// Ignore Ctrl-Z (SIGTSTP), which would return to the shell with watch mode's terminal state
@@ -1118,6 +1243,7 @@ impl KeyInput {
             return None;
         }
         let mut mode = saved;
+        mode.c_iflag &= !libc::IXON;
         mode.c_lflag &= !(libc::ICANON | libc::ECHO);
         // Make `read` return at once when no key is waiting.
         mode.c_cc[libc::VMIN] = 0;

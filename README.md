@@ -65,6 +65,8 @@ ration budget --reset          # Reset the saved budget to host defaults
 ration clean                   # Delete recent history and old submitted job logs
 ```
 
+`ration status -w` keeps a single SSH connection open per remote host (with older remote `ration` binaries, it falls back to polling at most once every 15s).
+
 Run `ration --help` or `ration <subcommand> --help` for all flags.
 
 ## How it works

@@ -1,7 +1,7 @@
 use crate::config::{self, EffectiveConfig};
 use crate::protocol::{
     JobId, JobState, LogStream, MAX_WIRE_LINE_BYTES, Mode, Request, Response, RunOptions,
-    StatusSnapshot, read_bounded_line,
+    StatusSnapshot, read_bounded_byte_line, read_bounded_line,
 };
 use crate::runner::{self, SpawnSpec};
 use crate::sys::{self, FileLock};
@@ -14,8 +14,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,13 +26,14 @@ enum ConnectErr {
 
 enum WireError {
     Disconnected(String),
+    TimedOut(String),
     Other(String),
 }
 
 impl WireError {
     fn into_string(self) -> String {
         match self {
-            WireError::Disconnected(s) | WireError::Other(s) => s,
+            WireError::Disconnected(s) | WireError::TimedOut(s) | WireError::Other(s) => s,
         }
     }
 }
@@ -364,23 +365,26 @@ fn read_admin_token(cfg: &EffectiveConfig) -> Option<String> {
 
 fn with_admin_token(cfg: &EffectiveConfig, req: &Request) -> Request {
     let mut owned = req.clone();
-    owned.attach_admin_token(read_admin_token(cfg));
+    owned.attach_admin_token(|| read_admin_token(cfg));
     owned
 }
 
 /// Return local daemon status without auto-starting a daemon. When no daemon is running,
 /// returns an offline snapshot with `daemon_pid == 0` and read-only persisted recent history.
-pub fn status_local_no_autostart(cfg: &EffectiveConfig) -> Result<StatusSnapshot, String> {
+pub fn status_local_no_autostart(
+    cfg: &EffectiveConfig,
+    timeout: Option<Duration>,
+) -> Result<StatusSnapshot, String> {
     if !cfg.config_errors.is_empty() {
         return Err(format!(
             "invalid configuration: {}",
             cfg.config_errors.join("; ")
         ));
     }
-    match send_local_if_running(cfg, &Request::Status {})? {
+    match send_local_if_running_with_timeout(cfg, &Request::Status {}, timeout)? {
         Some(Response::Status(snap)) => Ok(snap),
         Some(Response::Error { message }) => Err(message),
-        Some(other) => Err(format!("unexpected response: {other:?}")),
+        Some(_) => Err("unexpected response from daemon".to_string()),
         None => Ok(StatusSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_pid: 0,
@@ -413,21 +417,40 @@ pub fn send_local_if_running(
     cfg: &EffectiveConfig,
     req: &Request,
 ) -> Result<Option<Response>, String> {
+    send_local_if_running_with_timeout(cfg, req, None)
+}
+
+fn send_local_if_running_with_timeout(
+    cfg: &EffectiveConfig,
+    req: &Request,
+    timeout: Option<Duration>,
+) -> Result<Option<Response>, String> {
     let mut stream = match connect_verified(&cfg.socket_path) {
         Ok(s) => s,
         Err(ConnectErr::NotRunning) => return Ok(None),
         Err(ConnectErr::Fatal(e)) => return Err(e),
     };
+    if let Some(dur) = timeout {
+        let _ = stream.set_read_timeout(Some(dur));
+        let _ = stream.set_write_timeout(Some(dur));
+    }
+    let timeout_msg = |fallback: String| match timeout {
+        Some(d) => format!("ration daemon did not respond within {}s", d.as_secs()),
+        None => fallback,
+    };
     let req = with_admin_token(cfg, req);
     match write_request(&mut stream, &req) {
         Ok(()) => {}
         Err(WireError::Disconnected(_)) => return Ok(None),
+        Err(WireError::TimedOut(e)) => return Err(timeout_msg(e)),
         Err(WireError::Other(e)) => return Err(e),
     }
     let mut reader = BufReader::new(stream);
     match read_response(&mut reader) {
+        Ok(Response::Retry) => Ok(None),
         Ok(resp) => Ok(Some(resp)),
         Err(WireError::Disconnected(_)) => Ok(None),
+        Err(WireError::TimedOut(e)) => Err(timeout_msg(e)),
         Err(WireError::Other(e)) => Err(e),
     }
 }
@@ -490,7 +513,12 @@ pub fn send_to_host(
 
 /// Build a POSIX-safe remote shell command that works regardless of whether the remote user's
 /// login shell is bash, zsh, fish, tcsh, or nushell, and expands leading `~` on `ration_bin`.
-fn build_remote_posix_cmd(ration_bin: &str, args: &[String], remote_host: Option<&str>) -> String {
+fn build_remote_posix_cmd(
+    ration_bin: &str,
+    args: &[String],
+    remote_host: Option<&str>,
+    rpc_start_marker: bool,
+) -> String {
     let mut parts = Vec::with_capacity(args.len() + 2);
     if let Some(h) = remote_host {
         parts.push(shell_quote(h));
@@ -504,8 +532,13 @@ fn build_remote_posix_cmd(ration_bin: &str, args: &[String], remote_host: Option
     } else {
         ""
     };
+    let start_prefix = if rpc_start_marker {
+        format!("printf \"\\n{RPC_START_MARKER}\\n\"; ")
+    } else {
+        String::new()
+    };
     format!(
-        "sh -c '{host_prefix}PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; case \"$1\" in \"~\") bin=\"$HOME\";; \"~/\"*) bin=\"$HOME/${{1#\"~/\"}}\";; *) bin=\"$1\";; esac; shift; exec \"$bin\" \"$@\"' _ {}",
+        "sh -c '{host_prefix}PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; case \"$1\" in \"~\") bin=\"$HOME\";; \"~/\"*) bin=\"$HOME/${{1#\"~/\"}}\";; *) bin=\"$1\";; esac; shift; {start_prefix}exec \"$bin\" \"$@\"' _ {}",
         parts.join(" ")
     )
 }
@@ -619,27 +652,109 @@ pub fn watch_stdout_hup() {
     });
 }
 
-fn build_ssh_command(host_cfg: &config::HostConfig, remote_cmd: &str) -> Command {
-    // Put configured ssh_args first so they override built-in defaults (ssh takes the first value),
-    // and pass `-T` so `RequestTTY force` in ~/.ssh/config cannot corrupt binary framing or RPC JSON.
+/// Marker printed by the remote `sh -c` wrapper right before `exec ration _rpc`, separating
+/// login-shell profile output (including unterminated or JSON banners) from RPC replies.
+const RPC_START_MARKER: &str = "ration-rpc-start";
+
+/// Line printed before the first reply by `ration _rpc --persistent`, letting clients tell
+/// on the first response whether the remote supports a persistent session.
+pub const PERSISTENT_RPC_MARKER: &str = "ration-rpc-v1";
+
+const WATCH_SSH_PRE_OPTS: &[&str] = &[
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "LogLevel=ERROR",
+];
+const MAX_PREAMBLE_LINES: usize = 256;
+const MAX_SSH_STDERR_BYTES: usize = 16 * 1024;
+const STOP_POLL_SLICE: Duration = Duration::from_millis(50);
+const SILENT_EXIT255_MIN_BACKOFF_SECS: f64 = 15.0;
+
+/// Match OpenSSH exit-255 stderr phrases indicating permanent auth/host-key/config failures.
+fn is_fatal_ssh_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "permission denied (",
+        "permission denied.",
+        "host key verification failed",
+        "too many authentication failures",
+        "authentication failed",
+        "bad configuration option",
+        "cannot execute command-line and remote command",
+        "invalid time value",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Shared stop flag that wakes waiting workers immediately.
+#[derive(Default)]
+pub struct StopToken {
+    stopped: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stop(&self) {
+        *self.stopped.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap()
+    }
+
+    /// Wait up to `dur` or until `stop()` is called. Returns `true` if stopped.
+    pub fn wait_timeout(&self, dur: Duration) -> bool {
+        let guard = self.stopped.lock().unwrap();
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, dur, |stopped| !*stopped)
+            .unwrap();
+        *guard
+    }
+}
+
+fn build_ssh_command(host_cfg: &config::HostConfig, remote_cmd: &str, watch_rpc: bool) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args(&host_cfg.ssh_args)
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "LogLevel=ERROR",
-            "-T",
-        ])
-        .arg("--")
-        .arg(&host_cfg.ssh_target)
-        .arg(remote_cmd);
+    if watch_rpc {
+        // Put `-o` guards before `ssh_args` (OpenSSH uses first-match-wins for `-o` options).
+        cmd.args(WATCH_SSH_PRE_OPTS);
+    }
+    // Put configured ssh_args before the remaining defaults so users can override timeouts and
+    // ports (and LogLevel on one-shot calls), and pass `-T` so `RequestTTY force` in ~/.ssh/config
+    // cannot corrupt binary framing or RPC JSON.
+    cmd.args(&host_cfg.ssh_args).args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "LogLevel=ERROR",
+        "-T",
+    ]);
+    if watch_rpc {
+        // Also disable short-flag `-A`/`-X` overrides (OpenSSH short flags overwrite `-o` options).
+        cmd.args(["-a", "-x"]);
+    }
+    cmd.arg("--").arg(&host_cfg.ssh_target).arg(remote_cmd);
     cmd
 }
 
@@ -695,6 +810,31 @@ impl Drop for ChildWatchdog {
     }
 }
 
+fn format_ssh_failure(
+    host_name: &str,
+    ssh_target: &str,
+    status: Option<ExitStatus>,
+    stderr: &str,
+) -> String {
+    let status_desc = match status.map(|s| (s.code(), s.signal())) {
+        Some((Some(code), _)) => format!("exit {code}"),
+        Some((None, Some(sig))) => format!("killed by signal {sig}"),
+        _ => "terminated".to_string(),
+    };
+    let hint = if status.and_then(|s| s.code()) == Some(127)
+        || (stderr.contains("not found") && stderr.contains("ration"))
+    {
+        " (hint: install rationd on the remote host via `cargo install rationd`)"
+    } else {
+        ""
+    };
+    if stderr.is_empty() {
+        format!("remote host '{host_name}' ({ssh_target}) failed ({status_desc}){hint}")
+    } else {
+        format!("remote host '{host_name}' ({ssh_target}) failed ({status_desc}): {stderr}{hint}")
+    }
+}
+
 fn send_remote_with_timeout(
     cfg: &EffectiveConfig,
     host_name: &str,
@@ -703,9 +843,9 @@ fn send_remote_with_timeout(
 ) -> Result<Response, String> {
     let host_cfg = cfg.resolve_host(host_name)?;
     let ration_bin = host_cfg.ration_bin.as_deref().unwrap_or("ration");
-    let remote_cmd = build_remote_posix_cmd(ration_bin, &["_rpc".to_string()], None);
+    let remote_cmd = build_remote_posix_cmd(ration_bin, &["_rpc".to_string()], None, false);
 
-    let mut cmd = build_ssh_command(&host_cfg, &remote_cmd);
+    let mut cmd = build_ssh_command(&host_cfg, &remote_cmd, false);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -755,38 +895,412 @@ fn send_remote_with_timeout(
         return Ok(resp);
     }
 
-    let status_desc = match (output.status.code(), output.status.signal()) {
-        (Some(code), _) => format!("exit {code}"),
-        (None, Some(sig)) => format!("killed by signal {sig}"),
-        (None, None) => "terminated".to_string(),
-    };
-    Err(format!(
-        "remote host '{host_name}' ({}) failed ({status_desc}): {}{}",
-        host_cfg.ssh_target,
+    Err(format_ssh_failure(
+        host_name,
+        &host_cfg.ssh_target,
+        Some(output.status),
         stderr_str.trim(),
-        if stderr_str.contains("not found") {
-            " (hint: install rationd on the remote host via `cargo install rationd`)"
-        } else {
-            ""
-        }
     ))
 }
 
-/// Query status across local + all configured hosts in parallel.
-pub fn status_all_hosts(cfg: &EffectiveConfig) -> BTreeMap<String, Result<StatusSnapshot, String>> {
+pub enum RpcError {
+    Cancelled,
+    /// Permanent SSH auth, host-key, config, missing-binary, or protocol-skew error.
+    Fatal(String),
+    /// Transient failure with a minimum retry delay (e.g. silent exit 255 under `-q`).
+    Transient {
+        msg: String,
+        min_backoff_secs: f64,
+    },
+}
+
+type StderrCapture = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+
+/// Long-lived `ssh ... ration _rpc --persistent` session shared across watch polls.
+pub struct RemoteRpcSession {
+    host_name: String,
+    ssh_target: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    stderr: StderrCapture,
+    connected_at: Instant,
+    seen_start: bool,
+    persistent: bool,
+    responses_received: u64,
+    exited: Option<ExitStatus>,
+    reaped: bool,
+}
+
+impl RemoteRpcSession {
+    pub fn connect(cfg: &EffectiveConfig, host_name: &str) -> Result<Self, RpcError> {
+        let host_cfg = cfg.resolve_host(host_name).map_err(RpcError::Fatal)?;
+        let ration_bin = host_cfg.ration_bin.as_deref().unwrap_or("ration");
+        let args = ["_rpc".to_string(), "--persistent".to_string()];
+        let remote_cmd = build_remote_posix_cmd(ration_bin, &args, None, true);
+
+        let mut cmd = build_ssh_command(&host_cfg, &remote_cmd, true);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Put ssh in its own process group so teardown also kills ProxyCommand children and closes pipes.
+        sys::configure_child_process(&mut cmd, &[], None);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            let msg = format!("failed to invoke ssh for host '{host_name}': {e}");
+            if e.kind() == ErrorKind::NotFound {
+                RpcError::Fatal(msg)
+            } else {
+                RpcError::Transient {
+                    msg,
+                    min_backoff_secs: 0.0,
+                }
+            }
+        })?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let stderr_pipe = child.stderr.take().unwrap();
+
+        let mut fail_spawn = |label: &str, e: std::io::Error| {
+            drop(stdin.take());
+            sys::signal_pgrp(child.id(), libc::SIGKILL);
+            let _ = child.wait();
+            RpcError::Transient {
+                msg: format!("failed to start ssh {label} reader for '{host_name}': {e}"),
+                min_backoff_secs: 0.0,
+            }
+        };
+
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(2);
+        if let Err(e) = thread::Builder::new()
+            .name("ration-rpc-stdout".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    match read_bounded_byte_line(&mut reader, MAX_WIRE_LINE_BYTES) {
+                        Ok(Some(line)) => {
+                            if stdout_tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = stdout_tx.send(Err(e.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+        {
+            return Err(fail_spawn("stdout", e));
+        }
+
+        let stderr = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
+        let stderr_bg = Arc::clone(&stderr);
+        if let Err(e) = thread::Builder::new()
+            .name("ration-rpc-stderr".to_string())
+            .spawn(move || {
+                let mut pipe = stderr_pipe;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut guard = stderr_bg.0.lock().unwrap();
+                            guard.0.extend_from_slice(&chunk[..n]);
+                            if guard.0.len() > MAX_SSH_STDERR_BYTES {
+                                let drop_n = guard.0.len() - MAX_SSH_STDERR_BYTES;
+                                guard.0.drain(..drop_n);
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                stderr_bg.0.lock().unwrap().1 = true;
+                stderr_bg.1.notify_all();
+            })
+        {
+            return Err(fail_spawn("stderr", e));
+        }
+
+        Ok(Self {
+            host_name: host_name.to_string(),
+            ssh_target: host_cfg.ssh_target,
+            child,
+            stdin,
+            stdout_rx,
+            stderr,
+            connected_at: Instant::now(),
+            seen_start: false,
+            persistent: false,
+            responses_received: 0,
+            exited: None,
+            reaped: false,
+        })
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    pub fn responses_received(&self) -> u64 {
+        self.responses_received
+    }
+
+    pub fn connected_elapsed(&self) -> Duration {
+        self.connected_at.elapsed()
+    }
+
+    pub fn close(mut self, grace: Duration, stop: Option<&StopToken>) {
+        self.terminate_and_reap(grace, stop);
+    }
+
+    pub fn poll_status(
+        &mut self,
+        timeout: Duration,
+        stop: &StopToken,
+    ) -> Result<Response, RpcError> {
+        if stop.is_stopped() {
+            return Err(RpcError::Cancelled);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut payload = serde_json::to_string(&Request::Status {})
+            .map_err(|e| RpcError::Fatal(format!("failed to serialize status request: {e}")))?;
+        payload.push('\n');
+
+        // Abort if an unsolicited stdout line or EOF arrived while idle so replies cannot desync.
+        if self.responses_received > 0
+            && !matches!(self.stdout_rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return Err(self.finish_eof_error(stop));
+        }
+
+        let stdin = self.stdin.as_mut().expect("poll_status on closed session");
+        if stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            return Err(self.finish_eof_error(stop));
+        }
+
+        let mut skipped_preamble = 0usize;
+
+        loop {
+            if stop.is_stopped() {
+                return Err(RpcError::Cancelled);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RpcError::Transient {
+                    msg: format!(
+                        "timed out waiting for remote host '{}' ({}) after {}s",
+                        self.host_name,
+                        self.ssh_target,
+                        timeout.as_secs()
+                    ),
+                    min_backoff_secs: 0.0,
+                });
+            };
+
+            match self.stdout_rx.recv_timeout(STOP_POLL_SLICE.min(rem)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(self.finish_eof_error(stop));
+                }
+                Ok(Err(msg)) => {
+                    return Err(RpcError::Transient {
+                        msg: format!(
+                            "remote host '{}' ({}) failed: {msg}",
+                            self.host_name, self.ssh_target
+                        ),
+                        min_backoff_secs: 0.0,
+                    });
+                }
+                Ok(Ok(line)) => {
+                    let trimmed = line.trim_ascii();
+                    if !self.seen_start {
+                        if trimmed == RPC_START_MARKER.as_bytes() {
+                            self.seen_start = true;
+                            skipped_preamble = 0;
+                            continue;
+                        }
+                        if skipped_preamble < MAX_PREAMBLE_LINES {
+                            skipped_preamble += 1;
+                            continue;
+                        }
+                        return Err(RpcError::Transient {
+                            msg: format!(
+                                "too much preamble output from remote host '{}' ({}) before RPC start",
+                                self.host_name, self.ssh_target
+                            ),
+                            min_backoff_secs: 0.0,
+                        });
+                    }
+                    if trimmed.is_empty() {
+                        if self.responses_received == 0 && skipped_preamble < MAX_PREAMBLE_LINES {
+                            skipped_preamble += 1;
+                            continue;
+                        }
+                        return Err(RpcError::Transient {
+                            msg: format!(
+                                "unexpected empty output from remote host '{}' ({})",
+                                self.host_name, self.ssh_target
+                            ),
+                            min_backoff_secs: 0.0,
+                        });
+                    }
+                    if self.responses_received == 0
+                        && !self.persistent
+                        && trimmed == PERSISTENT_RPC_MARKER.as_bytes()
+                    {
+                        self.persistent = true;
+                        continue;
+                    }
+                    if let Ok(resp) = serde_json::from_slice::<Response>(trimmed) {
+                        self.stderr.0.lock().unwrap().0.clear();
+                        self.responses_received += 1;
+                        return Ok(resp);
+                    }
+                    let is_json_obj = trimmed.starts_with(b"{")
+                        && serde_json::from_slice::<serde_json::Value>(trimmed)
+                            .is_ok_and(|v| v.is_object());
+                    if self.responses_received == 0
+                        && !self.persistent
+                        && !is_json_obj
+                        && skipped_preamble < MAX_PREAMBLE_LINES
+                    {
+                        skipped_preamble += 1;
+                        continue;
+                    }
+                    if self.responses_received == 0 && is_json_obj {
+                        return Err(RpcError::Fatal(format!(
+                            "unexpected response from remote host '{}' ({}) ({} bytes; try upgrading local ration)",
+                            self.host_name,
+                            self.ssh_target,
+                            trimmed.len()
+                        )));
+                    }
+                    return Err(RpcError::Transient {
+                        msg: format!(
+                            "unexpected output from remote host '{}' ({}) ({} bytes)",
+                            self.host_name,
+                            self.ssh_target,
+                            trimmed.len()
+                        ),
+                        min_backoff_secs: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    fn read_stderr(&self) -> String {
+        let guard = self.stderr.0.lock().unwrap();
+        let (guard, _) = self
+            .stderr
+            .1
+            .wait_timeout_while(guard, Duration::from_millis(50), |(_, eof)| !*eof)
+            .unwrap();
+        String::from_utf8_lossy(&guard.0).trim().to_string()
+    }
+
+    fn finish_eof_error(&mut self, stop: &StopToken) -> RpcError {
+        self.terminate_and_reap(Duration::from_millis(500), Some(stop));
+        if stop.is_stopped() {
+            return RpcError::Cancelled;
+        }
+        let stderr = self.read_stderr();
+        let msg = format_ssh_failure(&self.host_name, &self.ssh_target, self.exited, &stderr);
+        let code = self.exited.and_then(|s| s.code());
+        if code == Some(127) || (code == Some(255) && is_fatal_ssh_stderr(&stderr)) {
+            return RpcError::Fatal(msg);
+        }
+        // If `-q` or `-E` silenced ssh stderr on a pre-handshake exit 255, start with a longer
+        // backoff in case the hidden error is an auth failure.
+        let min_backoff_secs =
+            if code == Some(255) && stderr.is_empty() && self.responses_received == 0 {
+                SILENT_EXIT255_MIN_BACKOFF_SECS
+            } else {
+                0.0
+            };
+        RpcError::Transient {
+            msg,
+            min_backoff_secs,
+        }
+    }
+
+    fn terminate_and_reap(&mut self, grace: Duration, stop: Option<&StopToken>) {
+        self.stdin.take();
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
+        let pid = self.child.id();
+        let mut state = sys::child_wait_state(pid);
+        if state == sys::ChildWaitState::Running && !grace.is_zero() {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline && !stop.is_some_and(StopToken::is_stopped) {
+                state = sys::child_wait_state(pid);
+                if state != sys::ChildWaitState::Running {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if state == sys::ChildWaitState::Running {
+            sys::signal_pgrp(pid, libc::SIGTERM);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                state = sys::child_wait_state(pid);
+                if state != sys::ChildWaitState::Running {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if state != sys::ChildWaitState::Gone {
+            // The child is still alive or an unreaped zombie, so `pid` cannot have been reused yet.
+            sys::signal_pgrp(pid, libc::SIGKILL);
+            if let Ok(status) = self.child.wait() {
+                self.exited = Some(status);
+            }
+        }
+    }
+}
+
+impl Drop for RemoteRpcSession {
+    fn drop(&mut self) {
+        let grace = if self.responses_received > 0 {
+            Duration::from_millis(200)
+        } else {
+            Duration::ZERO
+        };
+        self.terminate_and_reap(grace, None);
+    }
+}
+
+pub fn all_host_names(cfg: &EffectiveConfig) -> Vec<String> {
     let mut names = vec!["local".to_string()];
     for h in cfg.hosts.keys() {
         if h != "local" {
             names.push(h.clone());
         }
     }
+    names
+}
+
+/// Query status across local + all configured hosts in parallel.
+pub fn status_all_hosts(cfg: &EffectiveConfig) -> BTreeMap<String, Result<StatusSnapshot, String>> {
+    let names = all_host_names(cfg);
 
     let mut handles = Vec::with_capacity(names.len());
     for name in names {
         let cfg_clone = cfg.clone();
         handles.push(thread::spawn(move || {
             let res = if name == "local" {
-                status_local_no_autostart(&cfg_clone)
+                status_local_no_autostart(&cfg_clone, None)
             } else {
                 match send_remote_with_timeout(
                     &cfg_clone,
@@ -796,7 +1310,7 @@ pub fn status_all_hosts(cfg: &EffectiveConfig) -> BTreeMap<String, Result<Status
                 ) {
                     Ok(Response::Status(snap)) => Ok(snap),
                     Ok(Response::Error { message }) => Err(message),
-                    Ok(other) => Err(format!("unexpected response: {other:?}")),
+                    Ok(_) => Err("unexpected response from remote host".to_string()),
                     Err(e) => Err(e),
                 }
             };
@@ -1316,7 +1830,7 @@ pub fn run_remote_foreground(
     let ration_bin = host_cfg.ration_bin.as_deref().unwrap_or("ration");
 
     let framed = encode_remote_run_payload(opts)?;
-    let remote_cmd = build_remote_posix_cmd(ration_bin, &["_remote-run".to_string()], None);
+    let remote_cmd = build_remote_posix_cmd(ration_bin, &["_remote-run".to_string()], None, false);
     run_ssh_foreground(&host_cfg, host_name, &remote_cmd, Some(&framed))
 }
 
@@ -1508,7 +2022,7 @@ pub fn follow_remote(
         remote_args.push(n.to_string());
     }
 
-    let remote_cmd = build_remote_posix_cmd(ration_bin, &remote_args, Some(host_name));
+    let remote_cmd = build_remote_posix_cmd(ration_bin, &remote_args, Some(host_name), false);
     run_ssh_foreground(&host_cfg, host_name, &remote_cmd, None)
 }
 
@@ -1612,7 +2126,7 @@ fn run_ssh_foreground(
     remote_cmd: &str,
     stdin_prefix: Option<&[u8]>,
 ) -> Result<i32, String> {
-    let mut cmd = build_ssh_command(host_cfg, remote_cmd);
+    let mut cmd = build_ssh_command(host_cfg, remote_cmd, false);
     cmd.stdin(if stdin_prefix.is_some() {
         Stdio::piped()
     } else {
@@ -1671,6 +2185,8 @@ fn write_request(stream: &mut UnixStream, req: &Request) -> Result<(), WireError
             let msg = format!("failed to send request to daemon: {e}");
             if is_disconnect_io(&e) {
                 WireError::Disconnected(msg)
+            } else if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                WireError::TimedOut(msg)
             } else {
                 WireError::Other(msg)
             }
@@ -1683,6 +2199,8 @@ fn read_response(reader: &mut BufReader<UnixStream>) -> Result<Response, WireErr
         let msg = format!("failed to read daemon response: {e}");
         if is_disconnect_io(&e) {
             WireError::Disconnected(msg)
+        } else if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            WireError::TimedOut(msg)
         } else {
             WireError::Other(msg)
         }
