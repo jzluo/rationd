@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
 use std::ffi::OsString;
@@ -11,7 +12,11 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,7 +318,7 @@ pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
             &mut len,
         )
     };
-    (rc == 0).then_some(cred.pid as u32)
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
 }
 
 #[cfg(target_os = "macos")]
@@ -554,9 +559,14 @@ pub fn exec_with_qos(args: &[OsString]) -> i32 {
     127
 }
 
-/// Put child in its own process group, optionally lower CPU priority to at least `min_nice`
-/// via `setpriority(2)`, and (on Linux, when `affinity_cpus` is non-empty) pin via `sched_setaffinity(2)`.
-pub fn configure_child_process(cmd: &mut Command, affinity_cpus: &[u32], min_nice: Option<i32>) {
+/// Place the child in a new session (`setsid`, for managed jobs) or process group (`setpgid`),
+/// optionally lower CPU priority to at least `min_nice`, and pin Linux CPU affinity.
+pub fn configure_child_process(
+    cmd: &mut Command,
+    new_session: bool,
+    affinity_cpus: &[u32],
+    min_nice: Option<i32>,
+) {
     #[cfg(target_os = "linux")]
     let cpus_owned: Vec<u32> = affinity_cpus.to_vec();
     #[cfg(not(target_os = "linux"))]
@@ -564,7 +574,11 @@ pub fn configure_child_process(cmd: &mut Command, affinity_cpus: &[u32], min_nic
 
     unsafe {
         cmd.pre_exec(move || {
-            if libc::setpgid(0, 0) != 0 {
+            if new_session {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if let Some(nice_val) = min_nice {
@@ -900,33 +914,93 @@ pub fn close_inherited_fds() {
     }
 }
 
+fn is_valid_pid(pid: u32) -> bool {
+    pid >= 1 && pid <= i32::MAX as u32
+}
+
 fn is_safe_pgid(pid: u32) -> bool {
     pid > 1 && pid <= i32::MAX as u32
 }
 
-/// Confirm `pid` is a safe, live process group leader (`getpgid(pid) == pid`).
-pub fn verify_is_pgrp_leader(pid: u32) -> bool {
-    if !is_safe_pgid(pid) {
-        return false;
+/// Wait until direct child `pid` exits without reaping it (`WNOWAIT`), leaving the zombie in place
+/// so the kernel keeps `pid` (and its PGID/SID) pinned against recycling while teardown runs.
+pub fn wait_child_exit_nowait(pid: u32) -> io::Result<()> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
     }
-    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
-    pgid == pid as libc::pid_t
 }
 
-/// Return the parent PID of `pid`, used to verify that a registered child PGID actually belongs
-/// to the client holding a foreground lease.
+/// Create an `O_CLOEXEC` pipe, optionally setting `O_NONBLOCK` on either end.
+pub fn create_pipe(nonblock_rd: bool, nonblock_wr: bool) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for (fd, nonblock) in [
+        (read_fd.as_raw_fd(), nonblock_rd),
+        (write_fd.as_raw_fd(), nonblock_wr),
+    ] {
+        unsafe {
+            let fdflags = libc::fcntl(fd, libc::F_GETFD);
+            if fdflags < 0 || libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if nonblock {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+    }
+    Ok((read_fd, write_fd))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    /// Session ID when known (0 for macOS zombies, where XNU clears `PROC_FLAG_SLEADER` and
+    /// `getsid` returns `ESRCH`).
+    pub sid: u32,
+    pub start_time: u64,
+    pub is_zombie: bool,
+}
+
+/// Inspect `pid`'s parent, process group, session ID, start time, and zombie state.
 #[cfg(target_os = "macos")]
-pub fn process_ppid(pid: u32) -> Option<u32> {
-    if !is_safe_pgid(pid) {
+pub fn read_proc_info(pid: u32) -> Option<ProcInfo> {
+    if !is_valid_pid(pid) {
         return None;
     }
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // Pass `arg = 1` so unreaped zombies remain visible with intact start time and `SZOMB` status.
+    // For non-root callers the kernel already refuses other users' PIDs here.
     let rc = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
             size,
         )
@@ -934,67 +1008,169 @@ pub fn process_ppid(pid: u32) -> Option<u32> {
     if rc != size {
         return None;
     }
-    Some(info.pbi_ppid)
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_ppid(pid: u32) -> Option<u32> {
-    if !is_safe_pgid(pid) {
-        return None;
-    }
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat_ppid(&stat)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_ppid(stat: &[u8]) -> Option<u32> {
-    let rparen = stat.iter().rposition(|&b| b == b')')?;
-    let after_comm = std::str::from_utf8(&stat[rparen + 1..]).ok()?;
-    // Field 3 is `state` (index 0), so field 4 (`ppid`) is index 1.
-    after_comm.split_ascii_whitespace().nth(1)?.parse().ok()
-}
-
-/// Return a platform-specific start-time identity for `pid`, used to guard against PID reuse.
-#[cfg(target_os = "macos")]
-pub fn process_start_time(pid: u32) -> Option<u64> {
-    if !is_safe_pgid(pid) {
-        return None;
-    }
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
-            size,
-        )
-    };
-    if rc != size {
-        return None;
-    }
-    info.pbi_start_tvsec
+    let start_time = info
+        .pbi_start_tvsec
         .checked_mul(1_000_000)?
-        .checked_add(info.pbi_start_tvusec)
+        .checked_add(info.pbi_start_tvusec)?;
+    const PROC_FLAG_SLEADER: u32 = 0x20;
+    let is_zombie = info.pbi_status == libc::SZOMB;
+    let sid = if (info.pbi_flags & PROC_FLAG_SLEADER) != 0 {
+        pid
+    } else if !is_zombie {
+        let s = unsafe { libc::getsid(pid as libc::pid_t) };
+        if s > 0 { s as u32 } else { 0 }
+    } else {
+        0
+    };
+    Some(ProcInfo {
+        pid,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        sid,
+        start_time,
+        is_zombie,
+    })
 }
 
 #[cfg(target_os = "linux")]
-pub fn process_start_time(pid: u32) -> Option<u64> {
-    if !is_safe_pgid(pid) {
+fn proc_matches_self_pid_ns() -> bool {
+    static MATCHES: OnceLock<bool> = OnceLock::new();
+    if let Some(&cached) = MATCHES.get() {
+        return cached;
+    }
+    let Ok(link) = std::fs::read_link("/proc/self") else {
+        return false;
+    };
+    let matched = link.to_str().and_then(|s| s.parse::<u32>().ok()) == Some(std::process::id());
+    *MATCHES.get_or_init(|| matched)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_proc_info(pid: u32) -> Option<ProcInfo> {
+    if !is_valid_pid(pid) || !proc_matches_self_pid_ns() {
         return None;
     }
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat_start_time(&stat)
+    parse_proc_stat_info(pid, &stat)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_start_time(stat: &[u8]) -> Option<u64> {
+fn parse_proc_stat_info(pid: u32, stat: &[u8]) -> Option<ProcInfo> {
     // Field 2 (`comm`) is enclosed in parentheses and may contain spaces, `)`, or non-UTF-8 bytes.
     let rparen = stat.iter().rposition(|&b| b == b')')?;
     let after_comm = std::str::from_utf8(&stat[rparen + 1..]).ok()?;
-    // Fields after `comm` start at field 3 (`state`), so field 22 (`starttime`) is index 19.
-    after_comm.split_ascii_whitespace().nth(19)?.parse().ok()
+    // Fields after `comm` start at field 3 (`state` = idx 0):
+    // 1=ppid, 2=pgrp, 3=session, 17=num_threads, 19=starttime.
+    let mut fields = after_comm.split_ascii_whitespace();
+    let state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let pgrp_i: i32 = fields.next()?.parse().ok()?;
+    let sid_i: i32 = fields.next()?.parse().ok()?;
+    let num_threads: u32 = fields.nth(13)?.parse().ok()?;
+    let start_time: u64 = fields.nth(1)?.parse().ok()?;
+    // A multi-threaded process whose leader exited shows `'Z'` while worker threads still run.
+    let is_zombie = (state == "Z" && num_threads <= 1) || state == "X" || state == "x";
+    Some(ProcInfo {
+        pid,
+        ppid,
+        pgid: u32::try_from(pgrp_i).unwrap_or(0),
+        sid: u32::try_from(sid_i).unwrap_or(0),
+        start_time,
+        is_zombie,
+    })
+}
+
+/// Return a platform-specific start-time identity for `pid`, used to guard against PID reuse.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    read_proc_info(pid).map(|p| p.start_time)
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_processes() -> Option<Vec<ProcInfo>> {
+    if !proc_matches_self_pid_ns() {
+        return None;
+    }
+    let my_pid = std::process::id();
+    let my_euid = current_euid();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut out = Vec::new();
+    let mut saw_self = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if !is_valid_pid(pid) {
+            continue;
+        }
+        // Skip other non-root users; keep root-owned dirs because `PR_SET_DUMPABLE=0` makes
+        // same-UID `/proc/<pid>` root-owned while `/proc/<pid>/stat` remains readable.
+        if my_euid != 0
+            && let Ok(meta) = std::fs::symlink_metadata(entry.path())
+            && meta.uid() != my_euid
+            && meta.uid() != 0
+        {
+            continue;
+        }
+        if let Ok(stat) = std::fs::read(entry.path().join("stat"))
+            && let Some(info) = parse_proc_stat_info(pid, &stat)
+        {
+            if pid == my_pid {
+                saw_self = true;
+            }
+            out.push(info);
+        }
+    }
+    saw_self.then_some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_processes() -> Option<Vec<ProcInfo>> {
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+    let euid = current_euid();
+    let (kind, arg) = if euid == 0 {
+        (PROC_ALL_PIDS, 0)
+    } else {
+        (PROC_UID_ONLY, euid)
+    };
+    let est_bytes = unsafe { libc::proc_listpids(kind, arg, std::ptr::null_mut(), 0) };
+    if est_bytes <= 0 {
+        return None;
+    }
+    let my_pid = std::process::id();
+    let mut cap = (est_bytes as usize / std::mem::size_of::<libc::c_int>())
+        .saturating_add(64)
+        .max(256);
+    for _ in 0..3 {
+        let mut pids: Vec<libc::c_int> = vec![0; cap];
+        let buf_bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+        let got_bytes =
+            unsafe { libc::proc_listpids(kind, arg, pids.as_mut_ptr().cast(), buf_bytes) };
+        if got_bytes < 0 {
+            return None;
+        }
+        let count = (got_bytes as usize / std::mem::size_of::<libc::c_int>()).min(pids.len());
+        if count < pids.len() {
+            let mut out = Vec::with_capacity(count);
+            let mut saw_self = false;
+            for &raw_pid in &pids[..count] {
+                if raw_pid < 1 {
+                    continue;
+                }
+                let pid = raw_pid as u32;
+                if let Some(info) = read_proc_info(pid) {
+                    if pid == my_pid {
+                        saw_self = true;
+                    }
+                    out.push(info);
+                }
+            }
+            return saw_self.then_some(out);
+        }
+        cap = cap.saturating_mul(2);
+    }
+    None
 }
 
 pub fn signal_pid(pid: u32, sig: i32) {
@@ -1005,72 +1181,388 @@ pub fn signal_pid(pid: u32, sig: i32) {
     }
 }
 
+pub fn signal_verified_pid(pid: u32, expected_start: u64, sig: i32) {
+    if read_proc_info(pid).is_some_and(|p| p.start_time == expected_start) {
+        signal_pid(pid, sig);
+    }
+}
+
 pub fn signal_pgrp(pid: u32, sig: i32) {
-    if is_safe_pgid(pid) {
+    let my_pgid = unsafe { libc::getpgrp() } as u32;
+    if is_safe_pgid(pid) && pid != my_pgid {
         unsafe {
             libc::kill(-(pid as libc::pid_t), sig);
         }
     }
 }
 
-fn wait_pgrp_after_sigkill(pid: u32) {
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
-        if unsafe { libc::kill(-(pid as libc::pid_t), 0) != 0 } {
-            break;
+/// Return true if at least one member of process group `pid` exists and can be signalled.
+pub fn can_signal_pgrp(pid: u32) -> bool {
+    let my_pgid = unsafe { libc::getpgrp() } as u32;
+    is_safe_pgid(pid) && pid != my_pgid && unsafe { libc::kill(-(pid as libc::pid_t), 0) } == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTarget {
+    pub root_pid: u32,
+    pub root_start_time: Option<u64>,
+    /// Expected session ID of the root (for foreground leases: lets disconnect teardown match
+    /// surviving same-PGID grandchildren after the root exited without crossing sessions).
+    pub root_sid: Option<u32>,
+    /// True while this process holds `root_pid` unreaped, pinning its PID/PGID/SID against reuse.
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobTree {
+    target: JobTarget,
+    /// Verified `(pid -> start_time)` members discovered across scans.
+    tracked: BTreeMap<u32, u64>,
+    /// Live (non-zombie) members from the latest scan.
+    live: Vec<ProcInfo>,
+    /// True when the root is live or held unreaped (`pinned`), allowing atomic `kill(-root_pid)`.
+    root_live_or_pinned: bool,
+}
+
+impl JobTree {
+    fn from_scan(target: JobTarget, procs: &[ProcInfo], my_pid: u32) -> Self {
+        let mut tree = Self {
+            target,
+            tracked: BTreeMap::new(),
+            live: Vec::new(),
+            root_live_or_pinned: false,
+        };
+        tree.scan_with_procs(procs, my_pid);
+        tree
+    }
+
+    fn scan_with_procs(&mut self, procs: &[ProcInfo], my_pid: u32) {
+        let by_pid: BTreeMap<u32, ProcInfo> = procs.iter().map(|&p| (p.pid, p)).collect();
+        let raw_root = by_pid.get(&self.target.root_pid).copied();
+        let root_mismatched = raw_root.is_some_and(|r| {
+            self.target
+                .root_start_time
+                .is_some_and(|exp| r.start_time != exp)
+        });
+        let root_info = raw_root.filter(|_| !root_mismatched);
+        if let Some(r) = root_info {
+            if self.target.root_start_time.is_none() {
+                self.target.root_start_time = Some(r.start_time);
+            }
+            if r.sid == self.target.root_pid {
+                self.target.root_sid = Some(self.target.root_pid);
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        self.root_live_or_pinned =
+            !root_mismatched && (self.target.pinned || root_info.is_some_and(|r| !r.is_zombie));
+
+        self.tracked
+            .retain(|&pid, &mut start| by_pid.get(&pid).is_some_and(|p| p.start_time == start));
+
+        let mut matched: BTreeMap<u32, ProcInfo> = BTreeMap::new();
+        let add = |matched: &mut BTreeMap<u32, ProcInfo>, info: ProcInfo| -> bool {
+            info.pid != my_pid && is_safe_pgid(info.pid) && matched.insert(info.pid, info).is_none()
+        };
+
+        if let Some(r) = root_info {
+            add(&mut matched, r);
+        }
+        for &pid in self.tracked.keys() {
+            if let Some(&info) = by_pid.get(&pid) {
+                add(&mut matched, info);
+            }
+        }
+
+        // Match root PGID (and root session if the root is a session leader, including macOS
+        // zombies whose `sid` reads as 0 once `PROC_FLAG_SLEADER` clears). For an external lease
+        // whose root already exited, match surviving members of `pgid == root_pid` only within the
+        // registered session and started no earlier than the root.
+        if !root_mismatched {
+            let root_verified = root_info.is_some() || self.target.pinned;
+            let root_is_sleader = root_info.is_some_and(|r| r.sid == self.target.root_pid)
+                || (root_verified && self.target.root_sid == Some(self.target.root_pid));
+            for &info in procs {
+                if root_verified
+                    && (info.pgid == self.target.root_pid
+                        || (root_is_sleader && info.sid == self.target.root_pid))
+                {
+                    add(&mut matched, info);
+                } else if !root_verified
+                    && info.pgid == self.target.root_pid
+                    && info.pid != self.target.root_pid
+                    && let (Some(exp_sid), Some(min_start)) =
+                        (self.target.root_sid, self.target.root_start_time)
+                    && info.sid == exp_sid
+                    && info.start_time >= min_start
+                {
+                    add(&mut matched, info);
+                }
+            }
+        }
+
+        // Expand descendants by parent PID and by verified PGID leaders until fixed point.
+        loop {
+            let mut changed = false;
+            for &info in procs {
+                if matched.contains_key(&info.pid) {
+                    continue;
+                }
+                let parent_matched = matched.contains_key(&info.ppid);
+                let pgid_leader_matched = is_safe_pgid(info.pgid)
+                    && matched
+                        .get(&info.pgid)
+                        .is_some_and(|leader| leader.pgid == leader.pid);
+                if (parent_matched || pgid_leader_matched) && add(&mut matched, info) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (&pid, &info) in &matched {
+            self.tracked.insert(pid, info.start_time);
+        }
+        self.live = matched
+            .into_values()
+            .filter(|p| !p.is_zombie && p.pid != my_pid)
+            .collect();
+    }
+
+    pub fn capture(target: JobTarget) -> Option<Self> {
+        if !is_safe_pgid(target.root_pid) {
+            return None;
+        }
+        let procs = snapshot_processes()?;
+        let tree = Self::from_scan(target, &procs, std::process::id());
+        if tree.live.is_empty() {
+            let root_seen = procs.iter().any(|p| p.pid == target.root_pid);
+            // If the scan came back empty while the root is still alive (transient read error or
+            // a sandbox hiding other processes, e.g. macOS `(deny process-info* (target others))`),
+            // return `None` so `terminate_job` falls back to signalling `-root_pid`.
+            let root_hidden_but_live =
+                !root_seen && fallback_root_allowed(target) && can_signal_pgrp(target.root_pid);
+            let root_live_by_direct_read = read_proc_info(target.root_pid).is_some_and(|p| {
+                !p.is_zombie && target.root_start_time.is_none_or(|exp| p.start_time == exp)
+            });
+            if root_hidden_but_live || root_live_by_direct_read {
+                return None;
+            }
+        }
+        Some(tree)
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        match snapshot_processes() {
+            Some(procs) => {
+                self.scan_with_procs(&procs, std::process::id());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Downgrade a pinned root after it has been reaped so subsequent refreshes track only
+    /// already-verified `(pid, start_time)` descendants (and same-session PGID survivors).
+    pub fn unpin_root(&mut self) {
+        self.target.pinned = false;
+    }
+
+    /// Send `sig` (and optionally `SIGCONT`) once to every live tracked process.
+    /// When the root is live or pinned, signal `-root_pid` atomically so children forked during the
+    /// process scan also receive `sig`, and signal individually only members in other process groups.
+    pub fn signal(&self, sig: i32, send_sigcont: bool) {
+        let signalled_root_pgrp =
+            self.root_live_or_pinned && self.live.iter().any(|p| p.pgid == self.target.root_pid);
+        if signalled_root_pgrp {
+            signal_pgrp(self.target.root_pid, sig);
+            if send_sigcont && sig != libc::SIGCONT {
+                signal_pgrp(self.target.root_pid, libc::SIGCONT);
+            }
+        }
+        for p in &self.live {
+            if signalled_root_pgrp && p.pgid == self.target.root_pid {
+                continue;
+            }
+            signal_verified_pid(p.pid, p.start_time, sig);
+            if send_sigcont && sig != libc::SIGCONT {
+                signal_verified_pid(p.pid, p.start_time, libc::SIGCONT);
+            }
+        }
     }
 }
 
-pub fn kill_pgrp_graceful(pid: u32, grace: Duration) {
-    kill_pgrp_graceful_and_wake(pid, None, grace);
+fn fallback_root_allowed(target: JobTarget) -> bool {
+    if target.pinned || target.root_start_time.is_none() {
+        return true;
+    }
+    read_proc_info(target.root_pid).is_some_and(|p| {
+        !p.is_zombie
+            && p.pgid == target.root_pid
+            && target.root_start_time.is_none_or(|exp| p.start_time == exp)
+    })
 }
 
-pub fn kill_pgrp_graceful_and_wake(pid: u32, wake_pid: Option<u32>, grace: Duration) {
-    if !is_safe_pgid(pid) {
+fn fallback_pgrp_alive(target: JobTarget) -> bool {
+    if !can_signal_pgrp(target.root_pid) {
+        return false;
+    }
+    if let Some(info) = read_proc_info(target.root_pid)
+        && target
+            .root_start_time
+            .is_some_and(|exp| info.start_time != exp)
+    {
+        return false;
+    }
+    true
+}
+
+/// Terminate `target` (or wait for an already-signalled `tree` when `send_sigterm` is false):
+/// optionally send `SIGTERM` + `SIGCONT` once, poll up to `grace` (clamping promptly if
+/// `shutdown_flag` flips), then escalate to `SIGKILL` in a bounded loop. When `wake_pid` is set,
+/// send `SIGCONT` after initial signalling and again once teardown completes so a `Ctrl-Z`-stopped
+/// foreground client always wakes to reap its child and release its lease.
+pub fn terminate_job(
+    tree: Option<JobTree>,
+    target: JobTarget,
+    send_sigterm: bool,
+    grace: Duration,
+    shutdown_flag: Option<&AtomicBool>,
+    wake_pid: Option<(u32, u64)>,
+) {
+    terminate_job_inner(tree, target, send_sigterm, grace, shutdown_flag, wake_pid);
+    if let Some((wpid, wstart)) = wake_pid {
+        signal_verified_pid(wpid, wstart, libc::SIGCONT);
+    }
+}
+
+fn terminate_job_inner(
+    mut tree: Option<JobTree>,
+    target: JobTarget,
+    send_sigterm: bool,
+    grace: Duration,
+    shutdown_flag: Option<&AtomicBool>,
+    wake_pid: Option<(u32, u64)>,
+) {
+    if !is_safe_pgid(target.root_pid) {
         return;
     }
-    // Send SIGCONT alongside SIGTERM so a job stopped from a terminal (Ctrl-Z) handles SIGTERM,
-    // then wake a stopped lease client so it can reap the child and release its slot.
-    signal_pgrp(pid, libc::SIGTERM);
-    signal_pgrp(pid, libc::SIGCONT);
-    if let Some(wpid) = wake_pid {
-        signal_pid(wpid, libc::SIGCONT);
+    if tree.is_none() {
+        tree = JobTree::capture(target);
     }
-    let deadline = std::time::Instant::now() + grace;
-    while std::time::Instant::now() < deadline {
-        let alive = unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 };
-        if !alive {
+
+    if send_sigterm && !grace.is_zero() {
+        if let Some(ref t) = tree {
+            if t.live.is_empty() {
+                return;
+            }
+            t.signal(libc::SIGTERM, true);
+            if let Some((wpid, wstart)) = wake_pid {
+                signal_verified_pid(wpid, wstart, libc::SIGCONT);
+            }
+            thread::sleep(grace.min(Duration::from_millis(20)));
+        } else if fallback_root_allowed(target) {
+            signal_pgrp(target.root_pid, libc::SIGTERM);
+            signal_pgrp(target.root_pid, libc::SIGCONT);
+            if let Some((wpid, wstart)) = wake_pid {
+                signal_verified_pid(wpid, wstart, libc::SIGCONT);
+            }
+            thread::sleep(grace.min(Duration::from_millis(20)));
+        } else {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+    } else if tree.is_none() && !fallback_root_allowed(target) {
+        return;
     }
-    signal_pgrp(pid, libc::SIGKILL);
-    if let Some(wpid) = wake_pid {
-        signal_pid(wpid, libc::SIGCONT);
+
+    let mut deadline = Instant::now() + grace.saturating_sub(Duration::from_millis(20));
+    let mut shutdown_clamped = false;
+    while Instant::now() < deadline {
+        if let Some(flag) = shutdown_flag
+            && !shutdown_clamped
+            && flag.load(Ordering::SeqCst)
+        {
+            shutdown_clamped = true;
+            deadline = deadline.min(Instant::now() + Duration::from_millis(1500));
+        }
+        if let Some(ref mut t) = tree {
+            if t.refresh() && t.live.is_empty() {
+                return;
+            }
+        } else if !fallback_pgrp_alive(target) {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        thread::sleep(rem.min(Duration::from_millis(100)));
     }
-    wait_pgrp_after_sigkill(pid);
+
+    let kill_budget = if shutdown_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        Duration::from_millis(500)
+    } else {
+        // Large-memory processes can take multiple seconds in kernel exit_mm().
+        Duration::from_secs(5)
+    };
+    let kill_deadline = Instant::now() + kill_budget;
+    loop {
+        if let Some(ref mut t) = tree {
+            if t.refresh() && t.live.is_empty() {
+                return;
+            }
+            t.signal(libc::SIGKILL, false);
+            if target.pinned {
+                signal_pgrp(target.root_pid, libc::SIGKILL);
+            }
+        } else if fallback_pgrp_alive(target) {
+            signal_pgrp(target.root_pid, libc::SIGKILL);
+        } else {
+            return;
+        }
+        if Instant::now() >= kill_deadline {
+            if let Some(ref t) = tree
+                && !t.live.is_empty()
+            {
+                eprintln!(
+                    "[ration] warning: {} process(es) in job tree (root {}) survived SIGKILL",
+                    t.live.len(),
+                    target.root_pid
+                );
+            }
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
-/// Wait until no process remains in process group `pid`, escalating to `SIGKILL`
-/// if surviving grandchildren outlive `timeout`.
+pub fn kill_job_graceful(
+    target: JobTarget,
+    grace: Duration,
+    shutdown_flag: Option<&AtomicBool>,
+    wake_pid: Option<(u32, u64)>,
+) {
+    terminate_job(None, target, true, grace, shutdown_flag, wake_pid);
+}
+
+/// Wait until no process remains in process group `pid`, escalating to `SIGKILL` if surviving
+/// grandchildren outlive `timeout`.
 pub fn wait_pgrp_gone(pid: u32, timeout: Duration) {
     if !is_safe_pgid(pid) {
         return;
     }
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let alive = unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 };
-        if !alive {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
+    let deadline = Instant::now() + timeout;
+    while can_signal_pgrp(pid) {
+        if Instant::now() >= deadline {
             signal_pgrp(pid, libc::SIGKILL);
-            wait_pgrp_after_sigkill(pid);
+            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            while can_signal_pgrp(pid) && Instant::now() < kill_deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
             return;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -1265,42 +1757,85 @@ impl Drop for KeyInput {
     }
 }
 
-// Foreground signal forwarding (installed before spawn, restores oldact on drop).
+// Foreground signal forwarding: owned jobs queue signals on a self-pipe for `ration-sig-fwd`;
+// shared-pgrp children (nested foreground and SSH) and pipe/thread fallback signal directly.
 
-// Negative values target a process group (-pgid); positive values target a single pid.
-static ACTIVE_CHILD_TARGET: AtomicI32 = AtomicI32::new(0);
 static FORWARD_SIGINT: AtomicBool = AtomicBool::new(true);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+static DIRECT_SIGNAL_TARGET: AtomicI32 = AtomicI32::new(0);
+static UNFORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
 
 extern "C" fn forward_signal_handler(sig: libc::c_int) {
+    let saved_errno = unsafe { *errno_ptr() };
     LAST_SIGNAL.store(sig, Ordering::SeqCst);
     if sig == libc::SIGINT && !FORWARD_SIGINT.load(Ordering::SeqCst) {
+        unsafe { *errno_ptr() = saved_errno };
         return;
     }
-    let target = ACTIVE_CHILD_TARGET.load(Ordering::SeqCst);
-    if target != 0 {
-        unsafe {
-            libc::kill(target, sig);
-            if target < 0 {
-                // Wake a child stopped from a terminal (Ctrl-Z) so it handles the forwarded signal.
-                libc::kill(target, libc::SIGCONT);
-            }
+    let wr = SIGNAL_PIPE_WR.load(Ordering::SeqCst);
+    if wr >= 0 {
+        let byte = sig as u8;
+        unsafe { libc::write(wr, (&byte as *const u8).cast(), 1) };
+    } else {
+        let target = DIRECT_SIGNAL_TARGET.load(Ordering::SeqCst);
+        if !(-1..=1).contains(&target) {
+            unsafe { libc::kill(target, sig) };
+        } else {
+            UNFORWARDED_SIGNAL.store(sig, Ordering::SeqCst);
         }
     }
+    unsafe { *errno_ptr() = saved_errno };
 }
 
 pub struct ForegroundSignalGuard {
     old_int: libc::sigaction,
     old_term: libc::sigaction,
     old_hup: libc::sigaction,
+    pipe_rd: Option<OwnedFd>,
+    pipe_wr: Option<OwnedFd>,
+    stop_fwd: Option<Arc<AtomicBool>>,
+    forwarder: Option<thread::JoinHandle<Option<JobTree>>>,
 }
 
 impl ForegroundSignalGuard {
-    /// Install handlers before `Command::spawn` so signals during spawn are never lost.
+    /// Install handlers before `Command::spawn` for a foreground job owning its own process group.
     pub fn install_before_spawn() -> Self {
+        Self::install_handlers(create_pipe(false, true).ok())
+    }
+
+    /// Install handlers before `Command::spawn` for a child sharing this process's process group
+    /// (nested foreground runs and SSH).
+    pub fn install_for_shared_pgrp() -> Self {
+        Self::install_handlers(None)
+    }
+
+    fn install_handlers(pipe: Option<(OwnedFd, OwnedFd)>) -> Self {
         LAST_SIGNAL.store(0, Ordering::SeqCst);
-        ACTIVE_CHILD_TARGET.store(0, Ordering::SeqCst);
+        DIRECT_SIGNAL_TARGET.store(0, Ordering::SeqCst);
+        UNFORWARDED_SIGNAL.store(0, Ordering::SeqCst);
         FORWARD_SIGINT.store(true, Ordering::SeqCst);
+        let (pipe_rd, pipe_wr) = match pipe {
+            Some((rd, wr)) => {
+                SIGNAL_PIPE_WR.store(wr.as_raw_fd(), Ordering::SeqCst);
+                (Some(rd), Some(wr))
+            }
+            None => {
+                SIGNAL_PIPE_WR.store(-1, Ordering::SeqCst);
+                (None, None)
+            }
+        };
+
         unsafe {
             let mut old_int: libc::sigaction = std::mem::zeroed();
             let mut old_term: libc::sigaction = std::mem::zeroed();
@@ -1319,37 +1854,137 @@ impl ForegroundSignalGuard {
                 old_int,
                 old_term,
                 old_hup,
+                pipe_rd,
+                pipe_wr,
+                stop_fwd: None,
+                forwarder: None,
             }
         }
     }
 
-    pub fn attach_child(&self, child_pid: u32) {
+    /// Start forwarding queued/future local signals to `child_pid`'s process tree.
+    pub fn attach_child(
+        &mut self,
+        child_pid: u32,
+        child_start_time: Option<u64>,
+        child_sid: Option<u32>,
+    ) {
+        if let Some(rd) = self.pipe_rd.take() {
+            let target = JobTarget {
+                root_pid: child_pid,
+                root_start_time: child_start_time,
+                root_sid: child_sid,
+                pinned: true,
+            };
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_fwd = Arc::clone(&stop_flag);
+            if let Ok(handle) = thread::Builder::new()
+                .name("ration-sig-fwd".to_string())
+                .spawn(move || {
+                    let mut tree: Option<JobTree> = None;
+                    let mut buf = [0u8; 64];
+                    loop {
+                        if stop_fwd.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let n = unsafe {
+                            libc::read(rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                        };
+                        if n < 0 {
+                            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        let slice = &buf[..n as usize];
+                        let stop_seen = slice.contains(&0);
+                        if let Some(&byte) = slice.iter().rev().find(|&&b| b != 0) {
+                            let sig = byte as i32;
+                            match tree.as_mut() {
+                                Some(t) => {
+                                    let _ = t.refresh();
+                                    t.signal(sig, true);
+                                }
+                                None => {
+                                    if let Some(t) = JobTree::capture(target) {
+                                        t.signal(sig, true);
+                                        tree = Some(t);
+                                    } else {
+                                        signal_pgrp(child_pid, sig);
+                                        signal_pgrp(child_pid, libc::SIGCONT);
+                                    }
+                                }
+                            }
+                        }
+                        if stop_seen || stop_fwd.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    tree
+                })
+            {
+                self.stop_fwd = Some(stop_flag);
+                self.forwarder = Some(handle);
+                return;
+            }
+        }
+        // Fallback when pipe creation or thread spawn failed: forward directly to `-child_pid`.
+        SIGNAL_PIPE_WR.store(-1, Ordering::SeqCst);
         if is_safe_pgid(child_pid) {
-            FORWARD_SIGINT.store(true, Ordering::SeqCst);
-            self.attach_target(-(child_pid as i32));
+            DIRECT_SIGNAL_TARGET.store(-(child_pid as i32), Ordering::SeqCst);
+            let pending = UNFORWARDED_SIGNAL.swap(0, Ordering::SeqCst);
+            let sig = if pending != 0 {
+                pending
+            } else {
+                LAST_SIGNAL.load(Ordering::SeqCst)
+            };
+            if sig != 0 {
+                signal_pgrp(child_pid, sig);
+                signal_pgrp(child_pid, libc::SIGCONT);
+            }
         }
     }
 
-    /// Attach a child that shares this process's own process group (e.g., nested foreground
-    /// runs and SSH foreground invocations). Avoids sending a duplicate `SIGINT` when the
-    /// controlling terminal already delivered Ctrl-C to the entire foreground process group.
+    /// Stop forwarding and return any captured `JobTree` while keeping signal handlers installed
+    /// so a second signal during teardown cannot kill `ration`.
+    pub fn take_forwarded_tree(&mut self) -> Option<JobTree> {
+        SIGNAL_PIPE_WR.store(-1, Ordering::SeqCst);
+        DIRECT_SIGNAL_TARGET.store(0, Ordering::SeqCst);
+        if let Some(stop) = self.stop_fwd.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref wr) = self.pipe_wr
+            && self.forwarder.is_some()
+        {
+            // Wake `read()` if the pipe is empty; on `EAGAIN` the pipe is already non-empty so
+            // the forwarder cannot block and will observe `stop_fwd` right after reading.
+            let stop: u8 = 0;
+            unsafe { libc::write(wr.as_raw_fd(), (&stop as *const u8).cast(), 1) };
+        }
+        self.forwarder.take().and_then(|h| h.join().ok().flatten())
+    }
+
+    /// Attach a child that shares this process's own process group (nested foreground and SSH).
     pub fn attach_shared_pgrp_pid(&self, child_pid: u32) {
-        if is_safe_pgid(child_pid) {
-            let own_pgid = unsafe { libc::getpgrp() };
-            let tty_fg = open_foreground_tty(own_pgid).is_some();
-            FORWARD_SIGINT.store(!tty_fg, Ordering::SeqCst);
-            self.attach_target(child_pid as i32);
+        if !is_safe_pgid(child_pid) {
+            return;
+        }
+        let own_pgid = unsafe { libc::getpgrp() };
+        let tty_fg = open_foreground_tty(own_pgid).is_some();
+        FORWARD_SIGINT.store(!tty_fg, Ordering::SeqCst);
+        DIRECT_SIGNAL_TARGET.store(child_pid as i32, Ordering::SeqCst);
+        let pending = UNFORWARDED_SIGNAL.swap(0, Ordering::SeqCst);
+        if pending != 0 && (pending != libc::SIGINT || !tty_fg) {
+            signal_pid(child_pid, pending);
         }
     }
 
-    fn attach_target(&self, target: i32) {
-        ACTIVE_CHILD_TARGET.store(target, Ordering::SeqCst);
-        let pending = LAST_SIGNAL.load(Ordering::SeqCst);
-        if pending != 0 && (pending != libc::SIGINT || FORWARD_SIGINT.load(Ordering::SeqCst)) {
-            unsafe {
-                libc::kill(target, pending);
-            }
-        }
+    /// Detach a reaped shared-pgrp child before any post-wait cleanup runs.
+    pub fn clear_shared_pgrp_pid(&self) {
+        DIRECT_SIGNAL_TARGET.store(0, Ordering::SeqCst);
     }
 
     pub fn received_signal() -> Option<i32> {
@@ -1360,13 +1995,14 @@ impl ForegroundSignalGuard {
 
 impl Drop for ForegroundSignalGuard {
     fn drop(&mut self) {
-        ACTIVE_CHILD_TARGET.store(0, Ordering::SeqCst);
-        FORWARD_SIGINT.store(true, Ordering::SeqCst);
+        // Restore handlers first so no late signal runs against partially cleared statics.
         unsafe {
             libc::sigaction(libc::SIGINT, &self.old_int, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &self.old_term, std::ptr::null_mut());
             libc::sigaction(libc::SIGHUP, &self.old_hup, std::ptr::null_mut());
         }
+        let _ = self.take_forwarded_tree();
+        FORWARD_SIGINT.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1469,10 +2105,10 @@ impl TtyForegroundGuard {
                 if self.child_has_tty {
                     set_tty_pgrp(tty_fd, self.own_pgid);
                 }
-                // The kernel discards SIGTSTP in an orphaned group (no job-control shell to
-                // resume us), in which case the child simply continues.
+                // The kernel discards SIGTSTP in an orphaned group (no job-control shell
+                // to resume us), in which case the child simply continues.
                 libc::kill(0, libc::SIGTSTP);
-                // After `bg` the shell keeps the terminal, so the child stays in the background.
+                // After `bg` the shell keeps the terminal, so the child stays in background.
                 self.child_has_tty = libc::tcgetpgrp(tty_fd) == self.own_pgid;
                 if self.child_has_tty {
                     set_tty_pgrp(tty_fd, pid);
@@ -1491,11 +2127,11 @@ impl Drop for TtyForegroundGuard {
     }
 }
 
-/// Wait for a foreground child that does not have the terminal. If the child is stopped by
-/// SIGTTIN/SIGTTOU (trying to use the terminal from its background group), terminate its group
-/// instead of hanging.
+/// Wait for a child that was not given foreground terminal control. If it stops on SIGTTIN or
+/// SIGTTOU, report why and terminate its process tree so ration doesn't hang forever.
 pub fn wait_child_without_tty(child_pid: u32) -> io::Result<(ExitStatus, bool)> {
     let pid = child_pid as libc::pid_t;
+    let mut killed = false;
     loop {
         let mut status: libc::c_int = 0;
         if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } < 0 {
@@ -1506,10 +2142,10 @@ pub fn wait_child_without_tty(child_pid: u32) -> io::Result<(ExitStatus, bool)> 
             return Err(err);
         }
         if !libc::WIFSTOPPED(status) {
-            return Ok((ExitStatus::from_raw(status), false));
+            return Ok((ExitStatus::from_raw(status), killed));
         }
         let sig = libc::WSTOPSIG(status);
-        if sig == libc::SIGTTIN || sig == libc::SIGTTOU {
+        if (sig == libc::SIGTTIN || sig == libc::SIGTTOU) && !killed {
             if stdout_is_pipe_or_socket() {
                 eprintln!(
                     "[ration] error: the command tried to use the terminal while stdout is piped"
@@ -1519,24 +2155,19 @@ pub fn wait_child_without_tty(child_pid: u32) -> io::Result<(ExitStatus, bool)> 
                     "[ration] error: the command tried to use the terminal without foreground control"
                 );
             }
-            signal_pgrp(child_pid, libc::SIGTERM);
-            signal_pgrp(child_pid, libc::SIGCONT);
-            let deadline = std::time::Instant::now() + Duration::from_millis(3200);
-            let mut escalated = false;
-            loop {
-                let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-                if rc > 0 {
-                    return Ok((ExitStatus::from_raw(status), true));
-                }
-                if rc < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if !escalated && std::time::Instant::now() >= deadline {
-                    signal_pgrp(child_pid, libc::SIGKILL);
-                    escalated = true;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            let info = read_proc_info(child_pid);
+            kill_job_graceful(
+                JobTarget {
+                    root_pid: child_pid,
+                    root_start_time: info.map(|p| p.start_time),
+                    root_sid: info.and_then(|p| (p.sid > 0).then_some(p.sid)),
+                    pinned: true,
+                },
+                Duration::from_millis(3200),
+                None,
+                None,
+            );
+            killed = true;
         }
     }
 }
@@ -1711,15 +2342,184 @@ mod tests {
     }
 
     #[test]
-    fn parses_linux_proc_stat_start_time_and_ppid_with_tricky_comm() {
+    fn parses_linux_proc_stat_info_with_tricky_comm_and_multithreaded_zombie() {
         let normal =
             b"42 (sleep) S 1 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 100 10\n";
-        assert_eq!(parse_proc_stat_start_time(normal), Some(987654321));
-        assert_eq!(parse_proc_stat_ppid(normal), Some(1));
+        assert_eq!(
+            parse_proc_stat_info(42, normal),
+            Some(ProcInfo {
+                pid: 42,
+                ppid: 1,
+                pgid: 42,
+                sid: 42,
+                start_time: 987654321,
+                is_zombie: false,
+            })
+        );
 
         let tricky =
-            b"42 (a (b) \xff c) S 999 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 123456 100 10\n";
-        assert_eq!(parse_proc_stat_start_time(tricky), Some(123456));
-        assert_eq!(parse_proc_stat_ppid(tricky), Some(999));
+            b"42 (a (b) \xff c) Z 999 55 10 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 123456 100 10\n";
+        assert_eq!(
+            parse_proc_stat_info(42, tricky),
+            Some(ProcInfo {
+                pid: 42,
+                ppid: 999,
+                pgid: 55,
+                sid: 10,
+                start_time: 123456,
+                is_zombie: true,
+            })
+        );
+
+        // Multi-threaded process whose leader exited (`Z`, `num_threads=3`) is still alive.
+        let mt_zombie =
+            b"42 (worker) Z 999 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 3 0 123456 100 10\n";
+        assert_eq!(
+            parse_proc_stat_info(42, mt_zombie).map(|p| p.is_zombie),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn job_tree_tracks_escaped_pgrp_setsid_and_guards_pid_reuse() {
+        let p = |pid, ppid, pgid, sid, start_time, is_zombie| ProcInfo {
+            pid,
+            ppid,
+            pgid,
+            sid,
+            start_time,
+            is_zombie,
+        };
+
+        // Managed job (root 100, sid 100) spawns `timeout` (101, new pgid 101, sid 100) ->
+        // `regenie` (102, pgid 101, sid 100), plus a `setsid` child (103, pgid 103, sid 103),
+        // plus an unrelated bystander (200).
+        let scan1 = vec![
+            p(100, 50, 100, 100, 1000, false),
+            p(101, 100, 101, 100, 1010, false),
+            p(102, 101, 101, 100, 1020, false),
+            p(103, 100, 103, 103, 1030, false),
+            p(200, 50, 200, 200, 1040, false),
+        ];
+        let target = JobTarget {
+            root_pid: 100,
+            root_start_time: Some(1000),
+            root_sid: Some(100),
+            pinned: true,
+        };
+        let mut tree = JobTree::from_scan(target, &scan1, 50);
+        let live_pids: Vec<u32> = tree.live.iter().map(|x| x.pid).collect();
+        assert_eq!(live_pids, vec![100, 101, 102, 103]);
+
+        // Root 100 becomes an unreaped zombie (WNOWAIT), reparenting 101 and 103 to PID 1.
+        // Mock `sid = 0` on the zombie to match macOS XNU clearing `PROC_FLAG_SLEADER` on SZOMB:
+        // pre-orphaned session member 104 (`ppid=1, sid=100`) must still match via `root_sid`.
+        let scan2 = vec![
+            p(100, 50, 100, 0, 1000, true),
+            p(101, 1, 101, 100, 1010, false),
+            p(102, 101, 101, 100, 1020, false),
+            p(103, 1, 103, 103, 1030, false),
+            p(104, 1, 104, 100, 1050, false),
+            p(200, 50, 200, 200, 1040, false),
+        ];
+        tree.scan_with_procs(&scan2, 50);
+        assert_eq!(
+            tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
+            vec![101, 102, 103, 104]
+        );
+
+        // Foreground job: timeout (301) -> grandchild (302) captured pre-signal; after 300 and 301
+        // exit, 302 and any child 303 it forks stay tracked without adopting a recycled leaderless PGID.
+        let fg_target = JobTarget {
+            root_pid: 300,
+            root_start_time: Some(2000),
+            root_sid: Some(50),
+            pinned: true,
+        };
+        let fg_scan1 = vec![
+            p(300, 50, 300, 50, 2000, false),
+            p(301, 300, 301, 50, 2010, false),
+            p(302, 301, 301, 50, 2020, false),
+            p(309, 50, 50, 50, 1900, false),
+        ];
+        let mut fg_tree = JobTree::from_scan(fg_target, &fg_scan1, 50);
+        assert_eq!(
+            fg_tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
+            vec![300, 301, 302]
+        );
+        let fg_scan2 = vec![
+            p(300, 50, 300, 50, 2000, true),
+            p(302, 1, 301, 50, 2020, false),
+            p(303, 302, 301, 50, 2030, false),
+            p(309, 50, 50, 50, 1900, false),
+        ];
+        fg_tree.scan_with_procs(&fg_scan2, 50);
+        assert_eq!(
+            fg_tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
+            vec![302, 303]
+        );
+        // Once 302/303 exit, an unrelated process group reusing numeric PGID 301 is never matched.
+        let recycled_sub_pgid_scan = vec![
+            p(300, 50, 300, 50, 2000, true),
+            p(304, 1, 301, 50, 9999, false),
+            p(309, 50, 50, 50, 1900, false),
+        ];
+        fg_tree.scan_with_procs(&recycled_sub_pgid_scan, 50);
+        assert!(fg_tree.live.is_empty());
+
+        // Recycled root PID with a different start_time is never matched, even when pinned.
+        let recycled_scan = vec![p(100, 1, 100, 100, 9999, false)];
+        let reused_tree = JobTree::from_scan(target, &recycled_scan, 50);
+        assert!(reused_tree.live.is_empty());
+
+        // Unpinned lease disconnect after root exited: matches surviving same-session PGID member
+        // started >= root_start_time, but rejects different-session or earlier-started bystanders.
+        let lease_disconnect = JobTarget {
+            root_pid: 300,
+            root_start_time: Some(2000),
+            root_sid: Some(50),
+            pinned: false,
+        };
+        let disc_tree = JobTree::from_scan(
+            lease_disconnect,
+            &[
+                p(350, 1, 300, 50, 2050, false),
+                p(351, 1, 300, 99, 2050, false),
+                p(352, 1, 300, 50, 1999, false),
+            ],
+            50,
+        );
+        assert_eq!(
+            disc_tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
+            vec![350]
+        );
+
+        // Stale unpinned target without root_sid matches nothing when root is absent.
+        let stale_lease = JobTarget {
+            root_pid: 300,
+            root_start_time: Some(2000),
+            root_sid: None,
+            pinned: false,
+        };
+        let stale_tree = JobTree::from_scan(stale_lease, &[p(350, 1, 300, 50, 9999, false)], 50);
+        assert!(stale_tree.live.is_empty());
+
+        // Pinned target allows direct-pgrp fallback without /proc; unpinned does not.
+        assert!(fallback_root_allowed(target));
+        assert!(!fallback_root_allowed(stale_lease));
+
+        // PID 1 is valid for inspection (e.g. daemon as Linux container PID 1) but never matched.
+        assert!(is_valid_pid(1));
+        assert!(!is_safe_pgid(1));
+        let pid1_scan = vec![
+            p(1, 0, 1, 1, 1, false),
+            p(100, 1, 100, 100, 1000, false),
+            p(101, 100, 101, 100, 1010, false),
+        ];
+        let pid1_tree = JobTree::from_scan(target, &pid1_scan, 1);
+        assert_eq!(
+            pid1_tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
+            vec![100, 101]
+        );
     }
 }

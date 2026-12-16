@@ -223,6 +223,98 @@ impl Drop for TestEnv {
     }
 }
 
+/// Shell snippet asserting every PID listed in `pids_file` is gone (ignoring unreaped zombies).
+fn all_dead_shell_probe(pids_file: &std::path::Path) -> String {
+    let p_str = pids_file.display();
+    format!(
+        "pids=$(cat \"{p_str}\") && [ -n \"$pids\" ] || {{ echo NO_PIDS; exit 1; }}; \
+         alive=''; for p in $pids; do if kill -0 \"$p\" 2>/dev/null; then \
+         st=$(ps -o stat= -p \"$p\" 2>/dev/null | tr -d ' '); \
+         case \"$st\" in Z*) ;; '') if kill -0 \"$p\" 2>/dev/null; then alive=\"$alive $p\"; fi ;; *) alive=\"$alive $p\" ;; esac; fi; done; \
+         if [ -n \"$alive\" ]; then echo ALIVE:$alive; exit 1; else echo ALL_DEAD; fi"
+    )
+}
+
+fn wait_for_file(path: &std::path::Path, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{msg}");
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn is_pid_live(pid: libc::pid_t) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let st = String::from_utf8_lossy(&out.stdout);
+    let trimmed = st.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('Z')
+}
+
+/// Python script mimicking `timeout`: spawns a `setpgid(0, 0)` child (plus a `SIGTERM`-ignoring
+/// grandchild when `with_grandchild` is true), atomically writes their PIDs to `pids_file`, and
+/// sleeps until terminated.
+fn escaped_pgrp_python_script(pids_file: &std::path::Path, with_grandchild: bool) -> String {
+    let p_str = pids_file.display().to_string();
+    if with_grandchild {
+        format!(
+            r#"
+import os, subprocess, time
+pids_file = {p_str:?}
+timeout_code = """
+import os, signal, subprocess, time
+os.setpgid(0, 0)
+gc = subprocess.Popen(
+    ["python3", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('READY', flush=True); time.sleep(30)"],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+assert gc.stdout.readline().strip() == "READY"
+print(os.getpid(), gc.pid, flush=True)
+time.sleep(30)
+"""
+p = subprocess.Popen(["python3", "-c", timeout_code], stdout=subprocess.PIPE, text=True)
+t_pid, gc_pid = p.stdout.readline().split()
+tmp = pids_file + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{{t_pid}} {{gc_pid}}\n")
+os.replace(tmp, pids_file)
+time.sleep(30)
+"#
+        )
+    } else {
+        format!(
+            r#"
+import os, subprocess, time
+pids_file = {p_str:?}
+child_code = """
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(os.getpid(), flush=True)
+time.sleep(30)
+"""
+p = subprocess.Popen(
+    ["python3", "-c", child_code],
+    preexec_fn=lambda: os.setpgid(0, 0),
+    stdout=subprocess.PIPE,
+    text=True,
+)
+child_pid = p.stdout.readline().strip()
+tmp = pids_file + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{{os.getpid()}} {{child_pid}}\n")
+os.replace(tmp, pids_file)
+time.sleep(30)
+"#
+        )
+    }
+}
+
 // Kept at the crate root so `macos_shared_qos_preserves_dyld_env` can invoke
 // `--exact dyld_env_helper` without coupling to a submodule path.
 #[cfg(target_os = "macos")]

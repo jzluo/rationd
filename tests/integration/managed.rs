@@ -763,3 +763,337 @@ fn follow_with_devnull_stdout_and_cancel_reason_and_full_logs() {
         "HEAD_MARKER\n".len() + 310_000 + "\nTAIL_MARKER\n".len()
     );
 }
+
+#[test]
+fn cancel_stops_managed_timeout_escaped_pgrp_pre_orphaned_and_setsid_children() {
+    let env = TestEnv::new("cancel-escaped");
+    let pids_file = env.dir.join("escaped.pids");
+    let p_str = pids_file.display().to_string();
+
+    // Job 1 holds `--lock gpu0` and spawns three kinds of process-group-escaping descendants:
+    // 1. A `timeout`-style child calling `os.setpgid(0, 0)` whose own child ignores SIGTERM.
+    // 2. A pre-orphaned `setpgid(0, 0)` process whose intermediate parent exited before cancel
+    //    (reparented to PID 1, caught via the managed job's `setsid()` session).
+    // 3. A child calling `os.setsid()` directly (caught via the pre-signal PPID snapshot).
+    let py_script = format!(
+        r#"
+import os, signal, subprocess, sys, time
+
+pids_file = {p_str:?}
+
+# 1. timeout-style child (new pgrp) -> grandchild ignoring SIGTERM
+timeout_code = """
+import os, signal, subprocess, time
+os.setpgid(0, 0)
+gc = subprocess.Popen(
+    ["python3", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('READY', flush=True); time.sleep(30)"],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+assert gc.stdout.readline().strip() == "READY"
+print(os.getpid(), gc.pid, flush=True)
+time.sleep(30)
+"""
+p_timeout = subprocess.Popen(["python3", "-c", timeout_code], stdout=subprocess.PIPE, text=True)
+t_pid, gc_pid = p_timeout.stdout.readline().split()
+
+# 2. Pre-orphaned setpgid child (intermediate subshell exits immediately -> ppid becomes 1)
+orphan_code = """
+import os, subprocess
+child = subprocess.Popen(
+    ["python3", "-c", "import time; time.sleep(30)"],
+    preexec_fn=lambda: os.setpgid(0, 0),
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+print(child.pid, flush=True)
+"""
+orphan_pid = subprocess.check_output(["python3", "-c", orphan_code], text=True).strip()
+
+# 3. setsid() child (new pgrp AND new session, still attached to us by ppid)
+setsid_code = """
+import os, signal, time
+os.setsid()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(os.getpid(), flush=True)
+time.sleep(30)
+"""
+p_setsid = subprocess.Popen(["python3", "-c", setsid_code], stdout=subprocess.PIPE, text=True)
+s_pid = p_setsid.stdout.readline().strip()
+
+tmp = pids_file + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{{t_pid}} {{gc_pid}} {{orphan_pid}} {{s_pid}}\n")
+os.replace(tmp, pids_file)
+time.sleep(30)
+"#
+    );
+
+    let id1 = job_id(&env.run(&[
+        "submit", "-c", "1", "--lock", "gpu0", "--json", "--", "python3", "-c", &py_script,
+    ]));
+
+    wait_for_file(&pids_file, "escaped children never started");
+    thread::sleep(Duration::from_millis(80));
+
+    // Job 2 waits on `--lock gpu0` and verifies every escaped PID is already dead before running.
+    let id2 = job_id(&env.run(&[
+        "submit",
+        "-c",
+        "1",
+        "--lock",
+        "gpu0",
+        "--json",
+        "--shell",
+        &all_dead_shell_probe(&pids_file),
+    ]));
+
+    // Double cancel must be idempotent and must not release the lock before teardown finishes.
+    assert!(env.run(&["cancel", &id1.to_string()]).status.success());
+    assert!(env.run(&["cancel", &id1.to_string()]).status.success());
+
+    let w2 = env.run(&["wait", &id2.to_string(), "--json", "--timeout", "10"]);
+    assert!(
+        w2.status.success(),
+        "job2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&w2.stdout),
+        String::from_utf8_lossy(&w2.stderr)
+    );
+    let j2: Value = serde_json::from_slice(&w2.stdout).unwrap();
+    assert_eq!(j2["job"]["state"], "completed", "job2={j2}");
+    assert_eq!(
+        j2["stdout_tail"].as_str().unwrap().trim(),
+        "ALL_DEAD",
+        "lock was released while escaped descendants were still alive"
+    );
+
+    let w1 = env.run(&["wait", &id1.to_string(), "--json", "--timeout", "5"]);
+    let j1: Value = serde_json::from_slice(&w1.stdout).unwrap();
+    assert_eq!(j1["job"]["state"], "cancelled", "job1={j1}");
+}
+
+#[test]
+fn cancel_stops_managed_job_running_real_timeout() {
+    let has_timeout = Command::new("timeout")
+        .args(["1", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_timeout {
+        if cfg!(target_os = "linux") {
+            panic!("expected `timeout` binary on Linux");
+        }
+        return;
+    }
+    let env = TestEnv::new("managed-timeout");
+    let pid_file = env.dir.join("sleep.pid");
+    let pgid_file = env.dir.join("pgids.txt");
+    let p_str = pid_file.display().to_string();
+    let g_str = pgid_file.display().to_string();
+    // Trailing `; true` prevents bash from exec-optimizing `timeout` into the job's root PGID.
+    let script = format!(
+        "root_pgid=$(ps -o pgid= -p $$ | tr -d ' '); \
+         timeout 60 sh -c 'child_pgid=$(ps -o pgid= -p $$ | tr -d \" \"); \
+         echo \"'\"$root_pgid\"' $child_pgid\" > \"{g_str}.tmp\" && mv \"{g_str}.tmp\" \"{g_str}\"; \
+         echo $$ > \"{p_str}.tmp\" && mv \"{p_str}.tmp\" \"{p_str}\" && exec sleep 60'; true"
+    );
+    let id1 = job_id(&env.run(&[
+        "submit", "-c", "1", "--lock", "gpu0", "--json", "--shell", &script,
+    ]));
+    wait_for_file(&pid_file, "timeout child never started");
+    let pgids: Vec<String> = std::fs::read_to_string(&pgid_file)
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pgids.len(), 2, "pgids={pgids:?}");
+    assert_ne!(
+        pgids[0], pgids[1],
+        "timeout did not move its child into a separate process group"
+    );
+
+    let id2 = job_id(&env.run(&[
+        "submit",
+        "-c",
+        "1",
+        "--lock",
+        "gpu0",
+        "--json",
+        "--shell",
+        &all_dead_shell_probe(&pid_file),
+    ]));
+    assert!(env.run(&["cancel", &id1.to_string()]).status.success());
+    let w2 = env.run(&["wait", &id2.to_string(), "--json", "--timeout", "10"]);
+    assert!(w2.status.success());
+    let j2: Value = serde_json::from_slice(&w2.stdout).unwrap();
+    assert_eq!(j2["stdout_tail"].as_str().unwrap().trim(), "ALL_DEAD");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cancel_stops_jobs_under_process_inspection_and_signal_sandboxes() {
+    let probe = "(version 1)(allow default)(deny process-info*)";
+    if !Command::new("sandbox-exec")
+        .args(["-p", probe, "/usr/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+
+    // Both full process-info denial and self-only visibility (`target others`) must fall back to
+    // `-pgid` signalling for managed jobs and for foreground clients running in the same sandbox.
+    for (tag, profile) in [
+        ("sbx-deny", "(version 1)(allow default)(deny process-info*)"),
+        (
+            "sbx-self",
+            "(version 1)(allow default)(deny process-info* (target others))",
+        ),
+    ] {
+        let env = TestEnv::new(tag);
+        let mut daemon_cmd = env.cmd_for("sandbox-exec");
+        daemon_cmd
+            .args(["-p", profile])
+            .arg(&env.bin)
+            .args(["-q", "--", "true"]);
+        let start_out = daemon_cmd.output().unwrap();
+        assert!(
+            start_out.status.success(),
+            "tag={tag}: sandboxed daemon start failed: stderr={}",
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+
+        // Managed job under sandboxed daemon.
+        let pid_file = env.dir.join("managed.pid");
+        let p_str = pid_file.display();
+        let id1 = job_id(&env.run(&[
+            "submit",
+            "-c",
+            "1",
+            "--lock",
+            "gpu0",
+            "--json",
+            "--shell",
+            &format!(
+                "echo $$ > \"{p_str}.tmp\" && mv \"{p_str}.tmp\" \"{p_str}\" && exec sleep 30"
+            ),
+        ]));
+        wait_for_file(&pid_file, "sandboxed managed job never started");
+        let child_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        assert!(env.run(&["cancel", &id1.to_string()]).status.success());
+        let w1 = env.run(&["wait", &id1.to_string(), "--json", "--timeout", "10"]);
+        let j1: Value = serde_json::from_slice(&w1.stdout).unwrap();
+        assert_eq!(j1["job"]["state"], "cancelled", "tag={tag} job1={j1}");
+        assert!(
+            !is_pid_live(child_pid),
+            "tag={tag}: sandboxed managed cancel left child pid {child_pid} alive"
+        );
+
+        // Foreground job where the client is also inside the same sandbox so neither daemon nor
+        // client can call `proc_pidinfo` on the child.
+        let fg_pid_file = env.dir.join("fg.pid");
+        let fg_p_str = fg_pid_file.display();
+        let mut fg_cmd = env.cmd_for("sandbox-exec");
+        fg_cmd
+            .args(["-p", profile])
+            .arg(&env.bin)
+            .args([
+                "-q",
+                "-c",
+                "1",
+                "--shell",
+                &format!(
+                    "echo $$ > \"{fg_p_str}.tmp\" && mv \"{fg_p_str}.tmp\" \"{fg_p_str}\" && exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let fg_child = fg_cmd.spawn().unwrap();
+        wait_for_file(&fg_pid_file, "sandboxed foreground job never started");
+        let fg_pid: libc::pid_t = std::fs::read_to_string(&fg_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        let fg_id = st["running"][0]["id"].as_u64().unwrap();
+        assert!(env.run(&["cancel", &fg_id.to_string()]).status.success());
+        let fg_out = fg_child.wait_with_output().unwrap();
+        assert!(
+            !fg_out.status.success(),
+            "tag={tag}: sandboxed foreground job exited cleanly after cancel"
+        );
+        assert!(
+            !is_pid_live(fg_pid),
+            "tag={tag}: sandboxed foreground cancel left child pid {fg_pid} alive"
+        );
+    }
+
+    // A daemon denied `signal (target others)` can inspect processes but cannot kill foreign
+    // foreground children; `RegisterPid` must reject the unsignallable PID so `ration cancel`
+    // delegates teardown back to the connected unsandboxed client.
+    let sig_profile = "(version 1)(allow default)(deny signal (target others))";
+    if Command::new("sandbox-exec")
+        .args(["-p", sig_profile, "/usr/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let env = TestEnv::new("sbx-sig");
+        let mut daemon_cmd = env.cmd_for("sandbox-exec");
+        daemon_cmd
+            .args(["-p", sig_profile])
+            .arg(&env.bin)
+            .args(["-q", "--", "true"]);
+        let start_out = daemon_cmd.output().unwrap();
+        assert!(
+            start_out.status.success(),
+            "signal-sandboxed daemon start failed: stderr={}",
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+
+        let pid_file = env.dir.join("fg_sig.pid");
+        let p_str = pid_file.display();
+        let fg_child = env
+            .cmd()
+            .args([
+                "-q",
+                "-c",
+                "1",
+                "--shell",
+                &format!(
+                    "echo $$ > \"{p_str}.tmp\" && mv \"{p_str}.tmp\" \"{p_str}\" && exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_file(&pid_file, "unsandboxed foreground job never started");
+        let fg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        let fg_id = st["running"][0]["id"].as_u64().unwrap();
+        assert!(env.run(&["cancel", &fg_id.to_string()]).status.success());
+        let fg_out = fg_child.wait_with_output().unwrap();
+        assert!(
+            !fg_out.status.success(),
+            "signal-sandboxed daemon cancel left foreground job running"
+        );
+        assert!(
+            !is_pid_live(fg_pid),
+            "signal-sandboxed daemon cancel left child pid {fg_pid} alive"
+        );
+    }
+}
