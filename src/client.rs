@@ -12,6 +12,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -384,6 +385,7 @@ pub fn status_local_no_autostart(cfg: &EffectiveConfig) -> Result<StatusSnapshot
             version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_pid: 0,
             hostname: sys::hostname(),
+            home: Some(config::home_dir().display().to_string()),
             allow_submit: cfg.allow_submit,
             paused: false,
             uptime_secs: 0,
@@ -753,10 +755,14 @@ fn send_remote_with_timeout(
         return Ok(resp);
     }
 
+    let status_desc = match (output.status.code(), output.status.signal()) {
+        (Some(code), _) => format!("exit {code}"),
+        (None, Some(sig)) => format!("killed by signal {sig}"),
+        (None, None) => "terminated".to_string(),
+    };
     Err(format!(
-        "remote host '{host_name}' ({}) failed (exit {:?}): {}{}",
+        "remote host '{host_name}' ({}) failed ({status_desc}): {}{}",
         host_cfg.ssh_target,
-        output.status.code(),
         stderr_str.trim(),
         if stderr_str.contains("not found") {
             " (hint: install rationd on the remote host via `cargo install rationd`)"

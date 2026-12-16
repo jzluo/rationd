@@ -819,11 +819,14 @@ fn unsized_jobs_run_concurrently_past_full_cpu_budget_and_barrier() {
     assert_eq!(snap["queued"][0]["id"], def2);
     assert_eq!(snap["queued"][0]["effective_cpus"], 4);
 
-    // Status text shows `shared` (not `shared(0c)`) for `-c 0` jobs and `shared(4c)` for default jobs.
+    // Status text shows `-` (not `0`) for `-c 0` jobs, `4` for default jobs, and `+2 unrationed` in header.
     let status_txt = String::from_utf8_lossy(&env.run(&["status"]).stdout).into_owned();
-    assert!(!status_txt.contains("shared(0c)"), "status:\n{status_txt}");
-    assert!(status_txt.contains("shared(4c)"), "status:\n{status_txt}");
-    assert!(status_txt.contains("shared "), "status:\n{status_txt}");
+    assert!(
+        status_txt.contains("(+2 unrationed)"),
+        "status:\n{status_txt}"
+    );
+    assert!(status_txt.contains("  -  "), "status:\n{status_txt}");
+    assert!(status_txt.contains("  4  "), "status:\n{status_txt}");
 
     std::fs::write(&u_gate, "").unwrap();
     std::fs::write(&s1_gate, "").unwrap();

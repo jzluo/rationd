@@ -1126,3 +1126,24 @@ fn broken_pipe_on_stdout_exits_141_without_panic() {
         );
     }
 }
+
+#[test]
+fn watch_quits_on_q_and_restores_the_terminal() {
+    let env = TestEnv::new("pty-watch-q");
+    // A new pty has no size, and watch mode needs one to enable the alternate screen and key input.
+    let script = format!(
+        "stty rows 24 cols 80; '{}' status -w 60; echo code=$?; read w; echo got=$w",
+        env.bin.display()
+    );
+    let (mut child, mut pty) = Pty::spawn(env.cmd_for("/bin/sh").args(["-c", &script]));
+    pty.expect("\x1b[?1049h");
+    pty.expect("refreshing every 60s");
+    pty.send("q");
+    pty.expect("\x1b[?1049l");
+    pty.expect("code=0");
+    // Line input and echo work again.
+    pty.send("typed\n");
+    pty.expect("typed\r\n");
+    pty.expect("got=typed");
+    assert!(child.wait().unwrap().success());
+}

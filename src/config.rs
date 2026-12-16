@@ -898,10 +898,9 @@ pub fn parse_watch_interval_secs(spec: &str) -> Result<f64, String> {
 }
 
 pub fn format_mem_mb(mb: u64) -> String {
-    if mb >= 1024 && mb.is_multiple_of(1024) {
-        format!("{}G", mb / 1024)
-    } else if mb >= 1024 {
-        format!("{:.1}G", mb as f64 / 1024.0)
+    if mb >= 1024 {
+        let gb = format!("{:.1}", mb as f64 / 1024.0);
+        format!("{}G", gb.strip_suffix(".0").unwrap_or(&gb))
     } else {
         format!("{mb}M")
     }
@@ -942,6 +941,7 @@ mod tests {
         assert_eq!(format_mem_mb(512), "512M");
         assert_eq!(format_mem_mb(8192), "8G");
         assert_eq!(format_mem_mb(1536), "1.5G");
+        assert_eq!(format_mem_mb(1_547_289), "1511G");
 
         for mb in [1, 512, 1536, 8192, 13107] {
             let s = format_mem_mb_exact(mb);
