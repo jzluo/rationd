@@ -640,3 +640,928 @@ exec python3 -c 'import os, sys; os.setsid(); os.execv("/bin/sh", ["/bin/sh", "-
         );
     }
 }
+
+fn write_mock_ssh(dir: &std::path::Path, remote_state: &TestEnv, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock_ssh = dir.join("ssh");
+    let script = format!(
+        r#"#!/bin/sh
+raw_args="$*"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--" ]; then
+        shift
+        break
+    fi
+    shift
+done
+target="$1"
+remote_cmd="$2"
+export RATION_STATE_DIR='{remote_dir}'
+export RATION_SOCKET='{remote_sock}'
+export RATION_CONFIG='{remote_cfg}'
+unset RATION_HELD RATION_JOB_ID RATION_BYPASS
+{body}
+"#,
+        remote_dir = remote_state.dir.display(),
+        remote_sock = remote_state.sock.display(),
+        remote_cfg = remote_state.dir.join("config.json").display(),
+    );
+    std::fs::write(&mock_ssh, script).unwrap();
+    std::fs::set_permissions(&mock_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    format!("{}:{orig_path}", dir.display())
+}
+
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label} hung past {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn read_pid_file(path: &std::path::Path) -> libc::pid_t {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn assert_pids_reaped(pids: &[libc::pid_t], label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|&pid| unsafe { libc::kill(pid, 0) } == 0) {
+        assert!(
+            Instant::now() < deadline,
+            "{label}: process(es) {pids:?} lingered"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn watch_reuses_ssh_and_recovers_after_kill() {
+    let env = TestEnv::new("watch-ssh");
+    let remote_state = TestEnv::new("watch-ssh-r");
+    let bin_root = ExecDir::new("mock-watch-ssh");
+
+    let argv_log = env.dir.join("ssh-argv.log");
+    let count_file = env.dir.join("ssh-count");
+    let pid_file = env.dir.join("remote-rpc.pid");
+    let proxy_pid_file = env.dir.join("proxy.pid");
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        &format!(
+            r#"printf 'CALL: %s\n' "$raw_args" >> '{argv_log}'
+printf '%s\n' "$$" > '{pid_file}'
+# Emulate an ssh ProxyCommand child holding stderr open in ssh's process group.
+/bin/sleep 30 <&- >/dev/null &
+printf '%s\n' "$!" > '{proxy_pid_file}'
+printf 'x' >> '{count_file}'
+# Simulate hostile profile banners (Response-shaped JSON + unterminated non-UTF-8 Latin-1 0xe9).
+printf '{{"type":"login"}}\n'
+printf '{{"type":"ok","message":"fake banner"}}\n'
+printf 'Welcome \351 %s: ' "$target"
+exec /bin/sh -c "exec $remote_cmd""#,
+            argv_log = argv_log.display(),
+            count_file = count_file.display(),
+            pid_file = pid_file.display(),
+            proxy_pid_file = proxy_pid_file.display(),
+        ),
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "mock-box": {
+                "ssh_target": "mock-host",
+                "ration_bin": env.bin.display().to_string(),
+                "ssh_args": [
+                    "-A", "-X",
+                    "-o", "ForwardAgent=yes",
+                    "-o", "ControlMaster=auto",
+                    "-o", "BatchMode=no",
+                    "-o", "LogLevel=QUIET"
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Color-enabled TTY watch reuses a single SSH connection across live job updates.
+    let script = format!(
+        "stty rows 24 cols 100; '{}' status --all -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let (mut child, mut pty) = Pty::spawn(
+        env.cmd_for("/bin/sh")
+            .env("PATH", &mock_path)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .args(["-c", &script]),
+    );
+    pty.expect("\x1b[?1049h");
+    pty.expect("mock-box");
+    pty.expect("not running");
+
+    let job = job_id(&remote_state.run(&[
+        "submit",
+        "--json",
+        "--label",
+        "watch-reuse-job",
+        "--",
+        "/bin/sleep",
+        "30",
+    ]));
+    pty.expect("watch-reuse-job");
+    assert!(
+        remote_state
+            .run(&["cancel", &job.to_string()])
+            .status
+            .success()
+    );
+    pty.expect("cancelled");
+    assert_eq!(
+        std::fs::read(&count_file).unwrap().len(),
+        1,
+        "status --all -w must reuse a single SSH connection across refreshes"
+    );
+
+    // Verify watch SSH option precedence: security/batch/ControlMaster/LogLevel guards precede
+    // ssh_args (blocking user LogLevel=QUIET), and `-a -x` follow user `-A`/`-X`.
+    let watch_argv = std::fs::read_to_string(&argv_log).unwrap();
+    let watch_call = watch_argv
+        .lines()
+        .find(|l| l.contains("--persistent"))
+        .unwrap();
+    let user_agent = watch_call.find("ForwardAgent=yes").unwrap();
+    for opt in [
+        "ClearAllForwardings=yes",
+        "ForwardX11=no",
+        "ForwardAgent=no",
+        "ControlMaster=no",
+        "BatchMode=yes",
+        "LogLevel=ERROR",
+    ] {
+        let pos = watch_call
+            .find(opt)
+            .unwrap_or_else(|| panic!("missing {opt} in:\n{watch_call}"));
+        assert!(
+            pos < user_agent,
+            "{opt} must precede ssh_args:\n{watch_call}"
+        );
+    }
+    assert!(
+        watch_call.find(" -A ").unwrap() < watch_call.find(" -a -x ").unwrap(),
+        "-a -x must follow user -A:\n{watch_call}"
+    );
+
+    // 2. Kill the established remote session mid-watch and verify automatic reconnect + reuse.
+    let first_pid = read_pid_file(&pid_file);
+    unsafe { libc::kill(first_pid, libc::SIGKILL) };
+    pty.expect("(unreachable)");
+    pty.expect("retrying in 2s");
+    pty.expect("idle");
+
+    let second_pid = read_pid_file(&pid_file);
+    let second_proxy_pid = read_pid_file(&proxy_pid_file);
+    assert_ne!(first_pid, second_pid);
+
+    pty.send("q");
+    pty.expect("\x1b[?1049l");
+    pty.expect("code=0");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read(&count_file).unwrap().len(), 2);
+    assert_pids_reaped(&[second_pid, second_proxy_pid], "TTY watch q quit");
+
+    // 3. Persistent `_rpc` rejects non-status requests.
+    let mut rpc = env
+        .cmd()
+        .args(["_rpc", "--persistent"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        rpc.stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"op\":\"ping\"}\n")
+            .unwrap();
+    }
+    let rpc_out = rpc.wait_with_output().unwrap();
+    assert!(rpc_out.status.success());
+    let rpc_stdout = String::from_utf8_lossy(&rpc_out.stdout);
+    assert!(
+        rpc_stdout.contains("persistent rpc only supports status requests"),
+        "expected persistent _rpc rejection, got: {rpc_stdout:?}"
+    );
+}
+
+#[test]
+fn watch_signal_and_pipe_cleanup() {
+    let env = TestEnv::new("watch-sig");
+    let remote_state = TestEnv::new("watch-sig-r");
+    let bin_root = ExecDir::new("mock-sig-ssh");
+
+    let count_file = env.dir.join("ssh-count");
+    let pid_file = env.dir.join("remote-rpc.pid");
+    let proxy_pid_file = env.dir.join("proxy.pid");
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        &format!(
+            r#"printf '%s\n' "$$" > '{pid_file}'
+/bin/sleep 30 <&- >/dev/null &
+printf '%s\n' "$!" > '{proxy_pid_file}'
+printf 'x' >> '{count_file}'
+exec /bin/sh -c "exec $remote_cmd""#,
+            count_file = count_file.display(),
+            pid_file = pid_file.display(),
+            proxy_pid_file = proxy_pid_file.display(),
+        ),
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "mock-box": {
+                "ssh_target": "mock-host",
+                "ration_bin": env.bin.display().to_string(),
+            }
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    // Start remote daemon with a 2000-byte label so rendered frames exceed 1024 bytes for the
+    // partially drained stdout pipe test below (exercising PIPE_BUF == 512 on macOS).
+    let long_label = "x".repeat(2000);
+    assert!(
+        remote_state
+            .run(&["-q", "--label", &long_label, "--", "true"])
+            .status
+            .success()
+    );
+
+    // 1. TTY watch leaves alternate screen and reaps SSH + ProxyCommand on SIGHUP (129),
+    // even when launched with inherited SIGCHLD = SIG_IGN.
+    let hup_watch_pid_file = env.dir.join("hup-watch.pid");
+    let hup_script = format!(
+        "stty rows 24 cols 100; '{}' status -H mock-box -w 0.2 & echo $! > '{}'; wait $!; echo code=$?",
+        env.bin.display(),
+        hup_watch_pid_file.display()
+    );
+    let mut hup_cmd = env.cmd_for("/bin/sh");
+    hup_cmd
+        .env("PATH", &mock_path)
+        .env("TERM", "xterm-256color")
+        .args(["-c", &hup_script]);
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        hup_cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let (mut hup_child, mut hup_pty) = Pty::spawn(&mut hup_cmd);
+    hup_pty.expect("mock-box");
+    hup_pty.expect("idle");
+    let wp = read_pid_file(&hup_watch_pid_file);
+    let hup_rpc_pid = read_pid_file(&pid_file);
+    let hup_proxy_pid = read_pid_file(&proxy_pid_file);
+    unsafe { libc::kill(wp, libc::SIGHUP) };
+    hup_pty.expect("\x1b[?1049l");
+    hup_pty.expect("code=129");
+    assert!(hup_child.wait().unwrap().success());
+    assert_pids_reaped(&[hup_rpc_pid, hup_proxy_pid], "TTY watch SIGHUP");
+
+    // 2. TTY watch leaves alternate screen and reaps SSH + ProxyCommand on Ctrl-C (130).
+    let int_script = format!(
+        "stty rows 24 cols 100; '{}' status -H mock-box -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let mut int_cmd = env.cmd_for("/bin/sh");
+    int_cmd
+        .env("PATH", &mock_path)
+        .env("TERM", "xterm-256color")
+        .args(["-c", &int_script]);
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        int_cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let (mut int_child, mut int_pty) = Pty::spawn(&mut int_cmd);
+    int_pty.expect("mock-box");
+    int_pty.expect("idle");
+    let int_rpc_pid = read_pid_file(&pid_file);
+    let int_proxy_pid = read_pid_file(&proxy_pid_file);
+    int_pty.send("\x03");
+    int_pty.expect("\x1b[?1049l");
+    int_pty.expect("code=130");
+    assert!(int_child.wait().unwrap().success());
+    assert_pids_reaped(&[int_rpc_pid, int_proxy_pid], "TTY watch Ctrl-C");
+
+    // 3. `nohup` (inherited SIGHUP = SIG_IGN) survives SIGHUP and exits 143 on SIGTERM.
+    let mut nohup_cmd = env.cmd();
+    nohup_cmd
+        .args(["status", "-w", "0.1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        nohup_cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut nohup_watch = nohup_cmd.spawn().unwrap();
+    thread::sleep(Duration::from_millis(150));
+    unsafe { libc::kill(nohup_watch.id() as libc::pid_t, libc::SIGHUP) };
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        nohup_watch.try_wait().unwrap().is_none(),
+        "watch under nohup (SIGHUP=SIG_IGN) died on SIGHUP"
+    );
+    unsafe { libc::kill(nohup_watch.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        wait_child_bounded(
+            &mut nohup_watch,
+            Duration::from_secs(5),
+            "nohup watch SIGTERM"
+        )
+        .code(),
+        Some(143)
+    );
+
+    // 4. Non-TTY piped watch emits complete frames and reaps SSH + ProxyCommand on BrokenPipe (141).
+    let mut piped = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "--all", "-w", "0.2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut piped_out = piped.stdout.take().unwrap();
+    let mut captured = String::new();
+    let read_deadline = Instant::now() + Duration::from_secs(5);
+    while !(captured.contains("mock-box") && captured.contains("local")) {
+        use std::os::fd::AsRawFd;
+        assert!(
+            Instant::now() < read_deadline,
+            "piped watch never printed both hosts; output={captured:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: piped_out.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+            let mut chunk = [0u8; 4096];
+            let n = std::io::Read::read(&mut piped_out, &mut chunk).unwrap();
+            assert!(
+                n > 0,
+                "piped watch closed stdout early; output={captured:?}"
+            );
+            captured.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    }
+    let piped_pid = read_pid_file(&pid_file);
+    let piped_proxy_pid = read_pid_file(&proxy_pid_file);
+    drop(piped_out);
+    assert_eq!(
+        wait_child_bounded(&mut piped, Duration::from_secs(5), "piped watch BrokenPipe").code(),
+        Some(141)
+    );
+    assert_pids_reaped(&[piped_pid, piped_proxy_pid], "piped watch BrokenPipe");
+
+    // 5. Redirecting non-TTY watch stdout to /dev/null stays alive and exits 143 on SIGTERM.
+    let mut devnull_watch = env
+        .cmd()
+        .args(["status", "-w", "0.1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        devnull_watch.try_wait().unwrap().is_none(),
+        "status -w >/dev/null exited unexpectedly"
+    );
+    unsafe { libc::kill(devnull_watch.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        wait_child_bounded(
+            &mut devnull_watch,
+            Duration::from_secs(5),
+            "devnull watch SIGTERM"
+        )
+        .code(),
+        Some(143)
+    );
+
+    // 6. Partially drained stdout pipe (512 < free = 1024 < frame ~2100 < 4096) terminates
+    // promptly on SIGTERM and reaps ssh + ProxyCommand without blocking in `write(2)`.
+    let (read_fd, write_fd) = unsafe {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        for fd in fds {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    };
+    {
+        use std::os::fd::AsRawFd;
+        let rfd = read_fd.as_raw_fd();
+        let wfd = write_fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(wfd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(wfd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let fill = [b' '; 4096];
+        while unsafe { libc::write(wfd, fill.as_ptr().cast(), fill.len()) } > 0 {}
+        let one = [b' '; 1];
+        while unsafe { libc::write(wfd, one.as_ptr().cast(), 1) } > 0 {}
+        assert_eq!(unsafe { libc::fcntl(wfd, libc::F_SETFL, flags) }, 0);
+        // Drain exactly 1024 bytes so poll(POLLOUT) reports writable on macOS (PIPE_BUF == 512),
+        // while a single >1024-byte write would block.
+        let mut drain = [0u8; 1024];
+        let mut drained = 0;
+        while drained < drain.len() {
+            let n = unsafe {
+                libc::read(
+                    rfd,
+                    drain[drained..].as_mut_ptr().cast(),
+                    drain.len() - drained,
+                )
+            };
+            assert!(n > 0);
+            drained += n as usize;
+        }
+    }
+    let before_count = std::fs::read(&count_file).unwrap().len();
+    let mut blocked_watch = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "--all", "-w", "0.1"])
+        .stdout(Stdio::from(write_fd))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read(&count_file).unwrap().len() <= before_count {
+        assert!(
+            Instant::now() < connect_deadline,
+            "partial-pipe watch never spawned remote ssh"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(250));
+    let blocked_rpc_pid = read_pid_file(&pid_file);
+    let blocked_proxy_pid = read_pid_file(&proxy_pid_file);
+    unsafe { libc::kill(blocked_watch.id() as libc::pid_t, libc::SIGTERM) };
+    let term_status = wait_child_bounded(
+        &mut blocked_watch,
+        Duration::from_secs(5),
+        "partial-pipe watch SIGTERM",
+    );
+    drop(read_fd);
+    assert_eq!(term_status.code(), Some(143));
+    assert_pids_reaped(
+        &[blocked_rpc_pid, blocked_proxy_pid],
+        "partial-pipe watch SIGTERM",
+    );
+}
+
+#[test]
+fn watch_backoff_flapping_and_silent_exit255() {
+    let env = TestEnv::new("watch-backoff");
+    let remote_state = TestEnv::new("watch-backoff-r");
+    let bin_root = ExecDir::new("mock-backoff-ssh");
+
+    let flaky_count = env.dir.join("flaky-count");
+    let proxy_notfound_count = env.dir.join("proxy-notfound-count");
+    let profile_perm_count = env.dir.join("profile-perm-count");
+    let silent_count = env.dir.join("silent-count");
+    let flap_count = env.dir.join("flap-count");
+    let fail_gate = env.dir.join("fail.gate");
+    let proxy_gate = env.dir.join("proxy.gate");
+    let profile_gate = env.dir.join("profile.gate");
+    std::fs::write(&fail_gate, "fail").unwrap();
+    std::fs::write(&proxy_gate, "fail").unwrap();
+    std::fs::write(&profile_gate, "fail").unwrap();
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        &format!(
+            r#"case "$target" in
+flaky-host)
+    printf 'x' >> '{flaky_count}'
+    if [ -f '{fail_gate}' ]; then
+        echo "ssh: connect to host flaky-host: Connection refused" >&2
+        exit 255
+    fi
+    exec /bin/sh -c "exec $remote_cmd"
+    ;;
+proxy-notfound-host)
+    # Transient exit 255 containing "not found" must NOT trigger permanent missing-binary stop.
+    printf 'x' >> '{proxy_notfound_count}'
+    if [ -f '{proxy_gate}' ]; then
+        echo "ProxyCommand: upstream host not found" >&2
+        exit 255
+    fi
+    exec /bin/sh -c "exec $remote_cmd"
+    ;;
+profile-perm-host)
+    # Non-255 exit with "Permission denied." from remote profile noise must retry, not fatal-stop.
+    printf 'x' >> '{profile_perm_count}'
+    if [ -f '{profile_gate}' ]; then
+        echo "Permission denied." >&2
+        exit 1
+    fi
+    exec /bin/sh -c "exec $remote_cmd"
+    ;;
+silent-host)
+    # Pre-handshake exit 255 with empty stderr (e.g. `-q` or `-E`) must start at 15s backoff.
+    printf 'x' >> '{silent_count}'
+    exit 255
+    ;;
+flap-host)
+    # Serves 1 persistent reply then prints a mid-session plaintext notice and drops:
+    # must treat as transient (escalate 2s -> 4s), not fatal version skew.
+    printf 'x' >> '{flap_count}'
+    echo "stale profile warning" >&2
+    head -n 1 | /bin/sh -c "exec $remote_cmd"
+    printf '\nSession terminated for maintenance\n'
+    echo "Connection to flap-host closed by remote host." >&2
+    exit 255
+    ;;
+esac
+exit 255"#,
+            flaky_count = flaky_count.display(),
+            proxy_notfound_count = proxy_notfound_count.display(),
+            profile_perm_count = profile_perm_count.display(),
+            silent_count = silent_count.display(),
+            flap_count = flap_count.display(),
+            fail_gate = fail_gate.display(),
+            proxy_gate = proxy_gate.display(),
+            profile_gate = profile_gate.display(),
+        ),
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "flaky-box": { "ssh_target": "flaky-host", "ration_bin": env.bin.display().to_string() },
+            "proxy-box": { "ssh_target": "proxy-notfound-host", "ration_bin": env.bin.display().to_string() },
+            "profile-box": { "ssh_target": "profile-perm-host", "ration_bin": env.bin.display().to_string() },
+            "silent-box": { "ssh_target": "silent-host", "ration_bin": env.bin.display().to_string() },
+            "flap-box": { "ssh_target": "flap-host", "ration_bin": env.bin.display().to_string() },
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let spawn_watch_pty = |host: &str| {
+        let script = format!(
+            "stty rows 24 cols 100; '{}' status -H {host} -w 0.2; echo code=$?",
+            env.bin.display()
+        );
+        Pty::spawn(
+            env.cmd_for("/bin/sh")
+                .env("PATH", &mock_path)
+                .env("TERM", "xterm-256color")
+                .env_remove("NO_COLOR")
+                .args(["-c", &script]),
+        )
+    };
+
+    // 1. Transient failure backs off (2s), then recovers and reuses SSH.
+    let (mut flaky_child, mut flaky_pty) = spawn_watch_pty("flaky-box");
+    flaky_pty.expect("(unreachable)");
+    flaky_pty.expect("retrying in 2s");
+    let fails_before_heal = std::fs::read(&flaky_count).unwrap().len();
+    std::fs::remove_file(&fail_gate).unwrap();
+    flaky_pty.expect("not running");
+    let count_after_heal = std::fs::read(&flaky_count).unwrap().len();
+    assert!(count_after_heal > fails_before_heal);
+    thread::sleep(Duration::from_millis(500));
+    flaky_pty.send("q");
+    flaky_pty.expect("code=0");
+    assert!(flaky_child.wait().unwrap().success());
+    assert_eq!(std::fs::read(&flaky_count).unwrap().len(), count_after_heal);
+
+    // 2. Transient proxy "not found" (exit 255) and non-255 "Permission denied." both retry.
+    for (host, gate, count_file) in [
+        ("proxy-box", &proxy_gate, &proxy_notfound_count),
+        ("profile-box", &profile_gate, &profile_perm_count),
+    ] {
+        let (mut child, mut pty) = spawn_watch_pty(host);
+        pty.expect("retrying in 2s");
+        std::fs::remove_file(gate).unwrap();
+        pty.expect("not running");
+        pty.send("q");
+        pty.expect("code=0");
+        assert!(child.wait().unwrap().success());
+        assert!(std::fs::read(count_file).unwrap().len() >= 2);
+    }
+
+    // 3. Silent pre-handshake exit 255 starts with a 15s backoff.
+    let (mut silent_child, mut silent_pty) = spawn_watch_pty("silent-box");
+    silent_pty.expect("(unreachable)");
+    silent_pty.expect("retrying in 15s");
+    thread::sleep(Duration::from_millis(500));
+    silent_pty.send("q");
+    silent_pty.expect("code=0");
+    assert!(silent_child.wait().unwrap().success());
+    assert_eq!(std::fs::read(&silent_count).unwrap().len(), 1);
+
+    // 4. Flapping 1-reply drop (with mid-session non-JSON stdout) escalates backoff (2s -> 4s).
+    let (mut flap_child, mut flap_pty) = spawn_watch_pty("flap-box");
+    flap_pty.expect("retrying in 2s");
+    flap_pty.expect("retrying in 4s");
+    flap_pty.send("q");
+    flap_pty.expect("code=0");
+    assert!(flap_child.wait().unwrap().success());
+    assert_eq!(std::fs::read(&flap_count).unwrap().len(), 2);
+}
+
+#[test]
+fn watch_fatal_stop_idle_cpu_and_mid_interval_flush() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("watch-fatal");
+    let remote_state = TestEnv::new("watch-fatal-r");
+    let bin_root = ExecDir::new("mock-fatal-ssh");
+
+    let auth_count = env.dir.join("auth-count");
+    let auth_dot_count = env.dir.join("auth-dot-count");
+    let missing_count = env.dir.join("missing-count");
+    let skew_count = env.dir.join("skew-count");
+    let revoke_gate = env.dir.join("revoke.gate");
+    std::fs::write(&revoke_gate, "allow-first").unwrap();
+
+    let fake_skew_bin = bin_root.0.join("ration-skew");
+    std::fs::write(
+        &fake_skew_bin,
+        "#!/bin/sh\nread _line\nprintf '{\"type\":\"future_variant\",\"x\":1}\\n'\ncat >/dev/null\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_skew_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        &format!(
+            r#"case "$target" in
+auth-host)
+    printf 'x' >> '{auth_count}'
+    echo "Permission denied (publickey)." >&2
+    exit 255
+    ;;
+auth-dot-host)
+    printf 'x' >> '{auth_dot_count}'
+    echo "Permission denied." >&2
+    exit 255
+    ;;
+missing-host)
+    printf 'x' >> '{missing_count}'
+    echo "sh: ration: not found" >&2
+    exit 127
+    ;;
+skew-host)
+    printf 'x' >> '{skew_count}'
+    exec /bin/sh -c "exec $remote_cmd"
+    ;;
+revoke-host)
+    # Serves 1 reply then exits so reconnect hits fatal auth mid-interval in non-TTY watch.
+    if [ -f '{revoke_gate}' ]; then
+        rm -f '{revoke_gate}'
+        head -n 1 | /bin/sh -c "exec $remote_cmd"
+        exit 255
+    fi
+    echo "Permission denied (publickey)." >&2
+    exit 255
+    ;;
+esac
+exit 255"#,
+            auth_count = auth_count.display(),
+            auth_dot_count = auth_dot_count.display(),
+            missing_count = missing_count.display(),
+            skew_count = skew_count.display(),
+            revoke_gate = revoke_gate.display(),
+        ),
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "auth-box": { "ssh_target": "auth-host", "ration_bin": env.bin.display().to_string() },
+            "auth-dot-box": { "ssh_target": "auth-dot-host", "ration_bin": env.bin.display().to_string() },
+            "missing-box": { "ssh_target": "missing-host", "ration_bin": env.bin.display().to_string() },
+            "skew-box": { "ssh_target": "skew-host", "ration_bin": fake_skew_bin.display().to_string() },
+            "revoke-box": { "ssh_target": "revoke-host", "ration_bin": env.bin.display().to_string() },
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Single-host fatal TTY watch stops after 1 attempt and stays idle (no 100% CPU busy-spin).
+    let auth_script = format!(
+        "stty rows 24 cols 100; '{}' status -H auth-box -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let (mut auth_child, mut auth_pty) = Pty::spawn(
+        env.cmd_for("/bin/sh")
+            .env("PATH", &mock_path)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .args(["-c", &auth_script]),
+    );
+    auth_pty.expect("(unreachable)");
+    auth_pty.expect("stopped retrying");
+    thread::sleep(Duration::from_millis(800));
+    auth_pty.send("q");
+    auth_pty.expect("code=0");
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut wstatus: libc::c_int = 0;
+    assert_eq!(
+        unsafe { libc::wait4(auth_child.id() as libc::pid_t, &mut wstatus, 0, &mut ru) },
+        auth_child.id() as libc::pid_t
+    );
+    let _ = auth_child.try_wait();
+    let cpu_secs = ru.ru_utime.tv_sec as f64
+        + ru.ru_utime.tv_usec as f64 / 1e6
+        + ru.ru_stime.tv_sec as f64
+        + ru.ru_stime.tv_usec as f64 / 1e6;
+    assert!(
+        cpu_secs < 0.4,
+        "fatal TTY watch busy-spun: used {cpu_secs:.3}s CPU over 0.8s idle wait"
+    );
+    assert_eq!(std::fs::read(&auth_count).unwrap().len(), 1);
+
+    // 2. Permanent auth, missing-binary, and version-skew exit 1 in non-TTY watch without leaking raw JSON.
+    for (host, count_file, expected_count, forbidden) in [
+        ("auth-box", &auth_count, 2usize, None),
+        ("auth-dot-box", &auth_dot_count, 1usize, None),
+        ("missing-box", &missing_count, 1usize, None),
+        ("skew-box", &skew_count, 1usize, Some("future_variant")),
+    ] {
+        let mut piped = env
+            .cmd()
+            .env("PATH", &mock_path)
+            .args(["status", "-H", host, "-w", "0.2"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_child_bounded(
+            &mut piped,
+            Duration::from_secs(5),
+            "non-TTY watch on fatal error",
+        );
+        assert_eq!(status.code(), Some(1));
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut piped.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(out.contains("stopped retrying"), "{host} stdout={out}");
+        if let Some(secret) = forbidden {
+            assert!(!out.contains(secret), "{host} leaked raw JSON: {out}");
+        }
+        assert_eq!(std::fs::read(count_file).unwrap().len(), expected_count);
+    }
+
+    // 3. Non-TTY watch flushes the final fatal error frame if the sole worker stops mid-interval.
+    let mut revoke_piped = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "-H", "revoke-box", "-w", "0.2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let revoke_status = wait_child_bounded(
+        &mut revoke_piped,
+        Duration::from_secs(8),
+        "non-TTY watch mid-interval fatal flush",
+    );
+    assert_eq!(revoke_status.code(), Some(1));
+    let mut revoke_out = String::new();
+    std::io::Read::read_to_string(&mut revoke_piped.stdout.take().unwrap(), &mut revoke_out)
+        .unwrap();
+    assert!(
+        revoke_out.contains("not running") && revoke_out.contains("stopped retrying"),
+        "expected both initial Ready frame and final fatal error frame:\n{revoke_out}"
+    );
+}
+
+#[test]
+fn watch_legacy_clamp_and_wedged_local_quit() {
+    let env = TestEnv::new("watch-legacy");
+    let remote_state = TestEnv::new("watch-legacy-r");
+    let bin_root = ExecDir::new("mock-legacy-ssh");
+    let legacy_count = env.dir.join("legacy-count");
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        &format!(
+            r#"# Emulates an older v0.1.0 single-shot remote (ignores --persistent).
+printf 'x' >> '{legacy_count}'
+legacy_cmd=$(printf '%s' "$remote_cmd" | sed "s/ '--persistent'$//")
+head -n 1 | /bin/sh -c "exec $legacy_cmd"
+exit $?"#,
+            legacy_count = legacy_count.display(),
+        ),
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "legacy-box": { "ssh_target": "legacy-host", "ration_bin": env.bin.display().to_string() },
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Legacy single-shot remote is detected on reply #1 and clamped well past 1s (min 15s).
+    let legacy_script = format!(
+        "stty rows 24 cols 100; '{}' status -H legacy-box -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let (mut legacy_child, mut legacy_pty) = Pty::spawn(
+        env.cmd_for("/bin/sh")
+            .env("PATH", &mock_path)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .args(["-c", &legacy_script]),
+    );
+    legacy_pty.expect("legacy-box");
+    legacy_pty.expect("legacy SSH polling (min 15s; upgrade remote ration to reuse SSH)");
+    thread::sleep(Duration::from_millis(1200));
+    legacy_pty.send("q");
+    legacy_pty.expect("code=0");
+    assert!(legacy_child.wait().unwrap().success());
+    assert_eq!(std::fs::read(&legacy_count).unwrap().len(), 1);
+
+    // 2. Quitting watch (`q`) exits promptly even if the local daemon is SIGSTOP'd.
+    struct ContGuard(libc::pid_t);
+    impl Drop for ContGuard {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+    assert!(env.run(&["-q", "--", "true"]).status.success());
+    let snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+    let daemon_pid = snap["daemon_pid"].as_u64().unwrap() as libc::pid_t;
+    assert!(daemon_pid > 0);
+    unsafe { libc::kill(daemon_pid, libc::SIGSTOP) };
+    let cont_guard = ContGuard(daemon_pid);
+    let local_script = format!(
+        "stty rows 24 cols 100; '{}' status -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let (mut local_child, mut local_pty) =
+        Pty::spawn(env.cmd_for("/bin/sh").args(["-c", &local_script]));
+    local_pty.expect("\x1b[?1049h");
+    thread::sleep(Duration::from_millis(100));
+    let quit_started = Instant::now();
+    local_pty.send("q");
+    local_pty.expect("\x1b[?1049l");
+    local_pty.expect("code=0");
+    assert!(
+        quit_started.elapsed() < Duration::from_secs(5),
+        "watch hung on q while local daemon was SIGSTOP'd"
+    );
+    drop(cont_guard);
+    assert!(local_child.wait().unwrap().success());
+}

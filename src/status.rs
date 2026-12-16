@@ -114,15 +114,16 @@ pub fn should_color() -> bool {
         && std::env::var("TERM").ok().as_deref() != Some("dumb")
 }
 
-pub fn render_unreachable(out: &mut String, host: &str, err: &str, opts: RenderOpts) {
+pub fn render_connecting(out: &mut String, host: &str, opts: RenderOpts) {
     let header = [
         Cell::styled(sanitize(host), BOLD),
-        Cell::styled(" (unreachable)", RED),
+        Cell::styled("  connecting…", DIM),
     ];
     write_line(out, &header, opts);
+}
 
-    let clean = sanitize(err);
-    // At least 2 columns, so a double-width character always fits and the loop advances.
+pub fn render_note(out: &mut String, note: &str, opts: RenderOpts) {
+    let clean = sanitize(note);
     let budget = opts
         .width
         .map_or(usize::MAX, |width| width.saturating_sub(2).max(2));
@@ -133,6 +134,15 @@ pub fn render_unreachable(out: &mut String, host: &str, err: &str, opts: RenderO
         write_line(out, &[line], opts);
         rest = rest[chunk.len()..].trim_start();
     }
+}
+
+pub fn render_unreachable(out: &mut String, host: &str, err: &str, opts: RenderOpts) {
+    let header = [
+        Cell::styled(sanitize(host), BOLD),
+        Cell::styled(" (unreachable)", RED),
+    ];
+    write_line(out, &header, opts);
+    render_note(out, err, opts);
 }
 
 pub fn render_status(
@@ -270,7 +280,12 @@ fn render_header(out: &mut String, host: &str, snap: &StatusSnapshot, opts: Rend
         hw.perflevel1_cpus,
     ) {
         (Some(n0), Some(c0), Some(n1), Some(c1)) => {
-            format!("{} cores ({c0} {n0} + {c1} {n1})", hw.total_cpus)
+            format!(
+                "{} cores ({c0} {} + {c1} {})",
+                hw.total_cpus,
+                sanitize(n0),
+                sanitize(n1)
+            )
         }
         _ => match hw.numa_nodes.filter(|&nodes| nodes > 1) {
             Some(nodes) => format!("{} cores ({nodes} NUMA nodes)", hw.total_cpus),
@@ -282,12 +297,12 @@ fn render_header(out: &mut String, host: &str, snap: &StatusSnapshot, opts: Rend
         details.push(format!("{} RAM", format_mem_mb(total_mem)));
     }
     if let Some(pool) = snap.cpu_pool.as_deref() {
-        details.push(format!("pool {pool}"));
+        details.push(format!("pool {}", sanitize(pool)));
     }
     if snap.daemon_pid == 0 {
         details.push("auto-starts on first job".to_string());
     } else {
-        details.push(format!("v{}", snap.version));
+        details.push(format!("v{}", sanitize(&snap.version)));
         details.push(format!("up {}", format_duration(snap.uptime_secs)));
     }
     write_line(
@@ -576,7 +591,7 @@ fn format_blocker(job: &JobSummary, active_ids: &BTreeSet<JobId>) -> String {
     if waiting == "scheduler is paused" {
         "paused".to_string()
     } else if waiting.contains("CPUs in use (") {
-        waiting.split(" (").next().unwrap_or(waiting).to_string()
+        sanitize(waiting.split(" (").next().unwrap_or(waiting))
     } else {
         sanitize(waiting)
     }

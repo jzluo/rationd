@@ -7,49 +7,53 @@ use std::io::{self, BufRead};
 /// Upper bound for a single newline-delimited JSON frame on daemon or RPC streams.
 pub const MAX_WIRE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read a single newline-delimited line up to `max_bytes` bytes (excluding EOF).
-/// Returns `Ok(0)` on clean EOF and `Err(InvalidData)` if the line exceeds `max_bytes`.
+/// Read one newline-delimited line of raw bytes, capped at `max_bytes`.
+/// Returns `Ok(None)` at EOF and `Err(InvalidData)` if the line exceeds `max_bytes`.
+pub fn read_bounded_byte_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut raw = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        if raw.len().saturating_add(take) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        raw.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    Ok((!raw.is_empty()).then_some(raw))
+}
+
+/// Read one newline-delimited UTF-8 line, capped at `max_bytes`.
+/// Returns `Ok(0)` at EOF and `Err(InvalidData)` if the line exceeds `max_bytes`.
 pub fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut String,
     max_bytes: usize,
 ) -> io::Result<usize> {
     out.clear();
-    let mut raw = Vec::new();
-    loop {
-        let avail = reader.fill_buf()?;
-        if avail.is_empty() {
-            break;
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if raw.len() + take > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("message exceeds maximum size of {max_bytes} bytes"),
-                ));
-            }
-            raw.extend_from_slice(&avail[..take]);
-            reader.consume(take);
-            break;
-        }
-        let len = avail.len();
-        if raw.len() + len > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("message exceeds maximum size of {max_bytes} bytes"),
-            ));
-        }
-        raw.extend_from_slice(avail);
-        reader.consume(len);
-    }
-    let n = raw.len();
-    if n == 0 {
+    let Some(raw) = read_bounded_byte_line(reader, max_bytes)? else {
         return Ok(0);
-    }
-    let s = String::from_utf8(raw)
+    };
+    let n = raw.len();
+    *out = String::from_utf8(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}")))?;
-    *out = s;
     Ok(n)
 }
 
@@ -331,10 +335,7 @@ pub enum Request {
 
 impl Request {
     /// Attach the local daemon's lease-only admin token to administrative requests when present.
-    pub fn attach_admin_token(&mut self, token: Option<String>) {
-        let Some(tok) = token else {
-            return;
-        };
+    pub fn attach_admin_token(&mut self, read_token: impl FnOnce() -> Option<String>) {
         match self {
             Self::Pause { admin_token }
             | Self::Resume { admin_token }
@@ -347,7 +348,7 @@ impl Request {
             | Self::Cancel { admin_token, .. }
                 if admin_token.is_none() =>
             {
-                *admin_token = Some(tok);
+                *admin_token = read_token();
             }
             _ => {}
         }
