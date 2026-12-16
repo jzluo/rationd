@@ -926,17 +926,11 @@ exec /bin/sh -c "exec $remote_cmd""#,
 
     // 1. TTY watch leaves alternate screen and reaps SSH + ProxyCommand on SIGHUP (129),
     // even when launched with inherited SIGCHLD = SIG_IGN.
-    let hup_watch_pid_file = env.dir.join("hup-watch.pid");
-    let hup_script = format!(
-        "stty rows 24 cols 100; '{}' status -H mock-box -w 0.2 & echo $! > '{}'; wait $!; echo code=$?",
-        env.bin.display(),
-        hup_watch_pid_file.display()
-    );
-    let mut hup_cmd = env.cmd_for("/bin/sh");
+    let mut hup_cmd = env.cmd();
     hup_cmd
         .env("PATH", &mock_path)
         .env("TERM", "xterm-256color")
-        .args(["-c", &hup_script]);
+        .args(["status", "-H", "mock-box", "-w", "0.2"]);
     unsafe {
         use std::os::unix::process::CommandExt;
         hup_cmd.pre_exec(|| {
@@ -945,28 +939,26 @@ exec /bin/sh -c "exec $remote_cmd""#,
             Ok(())
         });
     }
-    let (mut hup_child, mut hup_pty) = Pty::spawn(&mut hup_cmd);
+    let (mut hup_child, mut hup_pty) = Pty::spawn_sized(&mut hup_cmd, 24, 100);
     hup_pty.expect("mock-box");
     hup_pty.expect("idle");
-    let wp = read_pid_file(&hup_watch_pid_file);
     let hup_rpc_pid = read_pid_file(&pid_file);
     let hup_proxy_pid = read_pid_file(&proxy_pid_file);
-    unsafe { libc::kill(wp, libc::SIGHUP) };
+    unsafe { libc::kill(hup_child.id() as libc::pid_t, libc::SIGHUP) };
     hup_pty.expect("\x1b[?1049l");
-    hup_pty.expect("code=129");
-    assert!(hup_child.wait().unwrap().success());
+    drop(hup_pty);
+    assert_eq!(
+        wait_child_bounded(&mut hup_child, Duration::from_secs(5), "TTY watch SIGHUP").code(),
+        Some(129)
+    );
     assert_pids_reaped(&[hup_rpc_pid, hup_proxy_pid], "TTY watch SIGHUP");
 
     // 2. TTY watch leaves alternate screen and reaps SSH + ProxyCommand on Ctrl-C (130).
-    let int_script = format!(
-        "stty rows 24 cols 100; '{}' status -H mock-box -w 0.2; echo code=$?",
-        env.bin.display()
-    );
-    let mut int_cmd = env.cmd_for("/bin/sh");
+    let mut int_cmd = env.cmd();
     int_cmd
         .env("PATH", &mock_path)
         .env("TERM", "xterm-256color")
-        .args(["-c", &int_script]);
+        .args(["status", "-H", "mock-box", "-w", "0.2"]);
     unsafe {
         use std::os::unix::process::CommandExt;
         int_cmd.pre_exec(|| {
@@ -974,15 +966,18 @@ exec /bin/sh -c "exec $remote_cmd""#,
             Ok(())
         });
     }
-    let (mut int_child, mut int_pty) = Pty::spawn(&mut int_cmd);
+    let (mut int_child, mut int_pty) = Pty::spawn_sized(&mut int_cmd, 24, 100);
     int_pty.expect("mock-box");
     int_pty.expect("idle");
     let int_rpc_pid = read_pid_file(&pid_file);
     let int_proxy_pid = read_pid_file(&proxy_pid_file);
     int_pty.send("\x03");
     int_pty.expect("\x1b[?1049l");
-    int_pty.expect("code=130");
-    assert!(int_child.wait().unwrap().success());
+    drop(int_pty);
+    assert_eq!(
+        wait_child_bounded(&mut int_child, Duration::from_secs(5), "TTY watch Ctrl-C").code(),
+        Some(130)
+    );
     assert_pids_reaped(&[int_rpc_pid, int_proxy_pid], "TTY watch Ctrl-C");
 
     // 3. `nohup` (inherited SIGHUP = SIG_IGN) survives SIGHUP and exits 143 on SIGTERM.
