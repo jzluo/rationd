@@ -1074,20 +1074,20 @@ pub fn wait_pgrp_gone(pid: u32, timeout: Duration) {
     }
 }
 
-// Daemon shutdown signal flag.
+// Shutdown signal flag (shared by daemon and status --watch).
 
-static DAEMON_SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn daemon_signal_handler(_sig: libc::c_int) {
-    DAEMON_SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+extern "C" fn shutdown_signal_handler(_sig: libc::c_int) {
+    SHUTDOWN_SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
 }
 
-pub fn install_daemon_signal_handlers() {
-    DAEMON_SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+pub fn install_shutdown_signal_handlers() {
+    SHUTDOWN_SIGNAL_RECEIVED.store(false, Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = daemon_signal_handler as *const () as usize;
+        sa.sa_sigaction = shutdown_signal_handler as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = 0;
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
@@ -1095,8 +1095,48 @@ pub fn install_daemon_signal_handlers() {
     }
 }
 
-pub fn daemon_signal_received() -> bool {
-    DAEMON_SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
+pub fn shutdown_signal_received() -> bool {
+    SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst)
+}
+
+/// Ignore Ctrl-Z (SIGTSTP), which would return to the shell with watch mode's terminal state
+/// (alternate screen, hidden cursor, no-echo input) still active.
+pub fn ignore_terminal_suspend() {
+    unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
+}
+
+/// Deliver stdin key presses immediately and without echo until dropped. Ctrl-C still sends SIGINT.
+pub struct KeyInput {
+    saved: libc::termios,
+}
+
+impl KeyInput {
+    /// Return `None` if stdin is not a terminal.
+    pub fn open() -> Option<Self> {
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+            return None;
+        }
+        let mut mode = saved;
+        mode.c_lflag &= !(libc::ICANON | libc::ECHO);
+        // Make `read` return at once when no key is waiting.
+        mode.c_cc[libc::VMIN] = 0;
+        mode.c_cc[libc::VTIME] = 0;
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &mode) };
+        Some(Self { saved })
+    }
+
+    pub fn pressed(&self, key: u8) -> bool {
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        n > 0 && buf[..n as usize].contains(&key)
+    }
+}
+
+impl Drop for KeyInput {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved) };
+    }
 }
 
 // Foreground signal forwarding (installed before spawn, restores oldact on drop).

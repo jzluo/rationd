@@ -721,7 +721,7 @@ impl Scheduler {
             return Some(format!(
                 "memory {}/{} in use",
                 format_mem_mb(self.used_mem_mb()),
-                format_mem_mb_exact(max_mem)
+                format_mem_mb(max_mem)
             ));
         }
         if self.paused {
@@ -767,7 +767,7 @@ impl Scheduler {
             return Some(format!(
                 "memory {}/{} in use",
                 format_mem_mb(self.used_mem_mb()),
-                format_mem_mb_exact(max_mem)
+                format_mem_mb(max_mem)
             ));
         }
         if !self.running.is_empty() && self.shared_used_cpus() > 0 {
@@ -1391,6 +1391,7 @@ impl Scheduler {
             version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_pid,
             hostname: self.hostname.clone(),
+            home: Some(crate::config::home_dir().display().to_string()),
             allow_submit: self.allow_submit,
             paused: self.paused,
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -1957,7 +1958,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(Mode::Shared { cpus: None }.display_short(0), "shared");
+        assert_eq!(Mode::Shared { cpus: None }.display_short(0), "-");
         assert_eq!(unrationed.snapshot(1).used_cpus, 0);
 
         // With default_cpus > startup max_cpus, dynamic clamping follows budget increases,
@@ -2028,7 +2029,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(Mode::Shared { cpus: None }.display_short(8), "shared(8c)");
+        assert_eq!(Mode::Shared { cpus: None }.display_short(8), "8");
     }
 
     #[test]

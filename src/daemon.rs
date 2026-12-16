@@ -712,7 +712,7 @@ pub fn run_daemon(
         .ok()
         .and_then(|path| sys::exe_id(&path).ok().map(|id| (path, id)));
 
-    sys::install_daemon_signal_handlers();
+    sys::install_shutdown_signal_handlers();
 
     let wakeup = WakeupPipe::new()?;
     let next_id_path = cfg.next_id_path.clone();
@@ -771,7 +771,7 @@ pub fn run_daemon(
     let mut last_periodic_check = Instant::now();
 
     loop {
-        if state.shutdown.load(Ordering::SeqCst) || sys::daemon_signal_received() {
+        if state.shutdown.load(Ordering::SeqCst) || sys::shutdown_signal_received() {
             if sys::file_id(&live_lock_path).ok() != Some(live_lock_id) {
                 state.skip_disk_writes.store(true, Ordering::SeqCst);
             }
@@ -821,12 +821,12 @@ pub fn run_daemon(
             },
         ];
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 250) };
-        if state.shutdown.load(Ordering::SeqCst) || sys::daemon_signal_received() {
+        if state.shutdown.load(Ordering::SeqCst) || sys::shutdown_signal_received() {
             continue;
         }
         if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
             loop {
-                if state.shutdown.load(Ordering::SeqCst) || sys::daemon_signal_received() {
+                if state.shutdown.load(Ordering::SeqCst) || sys::shutdown_signal_received() {
                     break;
                 }
                 match listener.accept() {

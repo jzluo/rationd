@@ -9,9 +9,10 @@ mod protocol;
 mod runner;
 mod scheduler;
 mod shim;
+mod status;
 mod sys;
 
-use crate::config::{EffectiveConfig, format_mem_mb, format_mem_mb_exact, parse_mem_mb};
+use crate::config::{EffectiveConfig, format_mem_mb_exact, parse_mem_mb};
 use crate::protocol::{
     JobId, JobState, LogStream, MAX_WIRE_LINE_BYTES, Mode, Request, Response, RunOptions,
     StatusSnapshot, read_bounded_line,
@@ -23,6 +24,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1330,7 +1332,7 @@ Show active jobs, queued jobs, and resource usage (read-only; does not start a d
 OPTIONS:
   -H, --host <NAME>        Target host (local or SSH alias; conflicts with --all)
   -a, --all                Show status for local and all configured hosts
-  -w, --watch [INTERVAL]   Refresh repeatedly (e.g. 0.5, 2s, 1m; default: 1s; conflicts with --json)
+  -w, --watch [INTERVAL]   Refresh repeatedly (e.g. 0.5, 2s, 1m; default: 1s; q or Ctrl-C to exit; conflicts with --json)
       --json               Output status as JSON
   -h, --help               Show this help";
 
@@ -1383,67 +1385,44 @@ fn cmd_status(mut parser: Parser, mut host: Option<String>) -> Result<i32, CliEr
 
     let cfg = EffectiveConfig::load();
     if let Some(interval) = watch_secs {
-        let sleep_dur = Duration::from_secs_f64(interval);
-        loop {
-            // Render into a buffer before clearing the screen so slow SSH polls do not leave a blank screen.
-            let (frame, _) = format_status_frame(&cfg, host.as_deref(), all, false);
-            out_print!("\x1b[2J\x1b[H{frame}\n(refreshing every {interval}s — Ctrl-C to exit)\n");
-            thread::sleep(sleep_dur);
-        }
+        return Ok(watch_status(cfg, host, all, interval));
     }
 
-    let (frame, code) = format_status_frame(&cfg, host.as_deref(), all, json);
-    if !frame.is_empty() {
-        out_print!("{frame}");
+    let statuses = fetch_status(&cfg, host.as_deref(), all);
+    let code = i32::from(statuses.values().any(Result::is_err));
+    if all && json {
+        let mut obj = serde_json::Map::new();
+        for (name, result) in statuses {
+            let value = match result {
+                Ok(snap) => serde_json::to_value(snap).unwrap(),
+                Err(e) => serde_json::json!({ "error": e }),
+            };
+            obj.insert(name, value);
+        }
+        out_println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+    } else if all {
+        out_print!("{}", format_statuses(&statuses, status::terminal_size()));
+    } else {
+        for result in statuses.values() {
+            match result {
+                Ok(snap) if json => {
+                    out_println!("{}", serde_json::to_string_pretty(snap).unwrap());
+                }
+                Ok(_) => out_print!("{}", format_statuses(&statuses, status::terminal_size())),
+                Err(e) => eprintln!("[ration] error: {e}"),
+            }
+        }
     }
     Ok(code)
 }
 
-fn format_status_frame(
-    cfg: &EffectiveConfig,
-    host: Option<&str>,
-    all: bool,
-    json: bool,
-) -> (String, i32) {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    if all {
-        let map = client::status_all_hosts(cfg);
-        let any_err = map.values().any(Result::is_err);
-        if json {
-            let mut obj = serde_json::Map::new();
-            for (h, res) in map {
-                match res {
-                    Ok(snap) => {
-                        obj.insert(h, serde_json::to_value(snap).unwrap());
-                    }
-                    Err(e) => {
-                        obj.insert(h, serde_json::json!({ "error": e }));
-                    }
-                }
-            }
-            let _ = writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap()
-            );
-        } else {
-            for (idx, (h, res)) in map.iter().enumerate() {
-                if idx > 0 {
-                    let _ = writeln!(out);
-                }
-                match res {
-                    Ok(snap) => format_status_human(&mut out, h, snap),
-                    Err(e) => {
-                        let _ = writeln!(out, "=== {h} (unreachable) ===\n  {e}");
-                    }
-                }
-            }
-        }
-        return (out, if any_err { 1 } else { 0 });
-    }
+type HostStatuses = BTreeMap<String, Result<StatusSnapshot, String>>;
 
-    let res = if client::is_local_host(host) {
+fn fetch_status(cfg: &EffectiveConfig, host: Option<&str>, all: bool) -> HostStatuses {
+    if all {
+        return client::status_all_hosts(cfg);
+    }
+    let result = if client::is_local_host(host) {
         client::status_local_no_autostart(cfg)
     } else {
         match client::send_to_host(cfg, host, &Request::Status {}) {
@@ -1453,248 +1432,85 @@ fn format_status_frame(
             Err(e) => Err(e),
         }
     };
-    match res {
-        Ok(snap) => {
-            if json {
-                let _ = writeln!(out, "{}", serde_json::to_string_pretty(&snap).unwrap());
-            } else {
-                format_status_human(&mut out, host.unwrap_or("local"), &snap);
-            }
-            (out, 0)
-        }
-        Err(e) => {
-            eprintln!("[ration] error: {e}");
-            (out, 1)
-        }
-    }
+    BTreeMap::from([(host.unwrap_or("local").to_string(), result)])
 }
 
-fn format_status_human(out: &mut String, host_label: &str, snap: &StatusSnapshot) {
-    use std::fmt::Write as _;
-    let state_tag = if snap.daemon_pid == 0 {
-        "NOT RUNNING"
-    } else if snap.paused {
-        "PAUSED"
-    } else if snap.exclusive_active.is_some() {
-        "EXCLUSIVE"
-    } else if snap.running.is_empty() {
-        "IDLE"
-    } else {
-        "ACTIVE"
+fn format_statuses(statuses: &HostStatuses, term: Option<(usize, usize)>) -> String {
+    let opts = status::RenderOpts {
+        width: term.map(|(cols, _)| cols),
+        color: status::should_color(),
     };
-
-    let hw_desc = match (
-        snap.hardware.perflevel0_name.as_deref(),
-        snap.hardware.perflevel0_cpus,
-        snap.hardware.perflevel1_name.as_deref(),
-        snap.hardware.perflevel1_cpus,
-    ) {
-        (Some(n0), Some(c0), Some(n1), Some(c1)) => {
-            format!("{} cores ({c0} {n0} + {c1} {n1})", snap.hardware.total_cpus)
-        }
-        _ => {
-            let numa = snap
-                .hardware
-                .numa_nodes
-                .filter(|&n| n > 1)
-                .map(|n| format!(", {n} NUMA nodes"))
-                .unwrap_or_default();
-            format!(
-                "{} cores ({}/{}{numa})",
-                snap.hardware.total_cpus, snap.hardware.os, snap.hardware.arch
-            )
-        }
-    };
-    let ram_desc = snap
-        .hardware
-        .total_mem_mb
-        .map(|m| format!(", {} RAM", format_mem_mb(m)))
-        .unwrap_or_default();
-
-    let mode_tag = if snap.allow_submit { "" } else { " lease-only" };
-    let _ = writeln!(
-        out,
-        "=== {host_label} ({}) [{}] ===",
-        snap.hostname, state_tag
-    );
-    if snap.daemon_pid == 0 {
-        let _ = writeln!(
-            out,
-            "  daemon: not running (auto-starts on first job){mode_tag} | hw: {}{ram_desc}",
-            hw_desc
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "  daemon: pid={} v{} uptime={}s idle_exit={}s{mode_tag} | hw: {}{ram_desc}",
-            snap.daemon_pid, snap.version, snap.uptime_secs, snap.idle_secs, hw_desc
-        );
-    }
-
-    let pool_desc = snap
-        .cpu_pool
-        .as_deref()
-        .map(|p| format!(" | pin_pool={p}"))
-        .unwrap_or_default();
-    let mem_desc = snap
-        .max_mem_mb
-        .map(|max| {
-            format!(
-                " | mem={}/{}",
-                format_mem_mb(snap.used_mem_mb),
-                format_mem_mb_exact(max)
-            )
-        })
-        .unwrap_or_default();
-    let unsized_running = snap
-        .running
-        .iter()
-        .filter(|j| !j.mode.is_exclusive() && j.effective_cpus == 0)
-        .count();
-    let unsized_desc = if unsized_running > 0 {
-        format!(" (+{unsized_running} unsized)")
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
-        out,
-        "  budget: {}/{} CPUs{unsized_desc}{mem_desc}{pool_desc} | shared_qos={} | running={} queued={}",
-        snap.used_cpus,
-        snap.max_cpus,
-        snap.shared_qos.as_str(),
-        snap.running.len(),
-        snap.queued.len()
-    );
-
-    if !snap.held_locks.is_empty() {
-        let lock_str: Vec<String> = snap
-            .held_locks
-            .iter()
-            .map(|(name, id)| format!("{name}(#{id})"))
-            .collect();
-        let _ = writeln!(out, "  locks:  {}", lock_str.join(", "));
-    }
-
     let now = sys::now_unix_secs();
-
-    if !snap.running.is_empty() {
-        let _ = writeln!(out, "  RUNNING:");
-        for j in &snap.running {
-            let elapsed = j.started_at.map(|s| now.saturating_sub(s)).unwrap_or(0);
-            let mut mode_str = if j.assigned_cpus.is_empty() {
-                j.mode.display_short(j.effective_cpus)
-            } else {
-                format!(
-                    "{} @ {}",
-                    j.mode.display_short(j.effective_cpus),
-                    cpuset::format_cpulist(&j.assigned_cpus)
-                )
-            };
-            if j.mem_mb > 0 {
-                mode_str.push_str(&format!(" {}", format_mem_mb(j.mem_mb)));
-            }
-            if !j.locks.is_empty() {
-                mode_str.push_str(&format!(" [{}]", j.locks.join(",")));
-            }
-            let cancelling_tag = if j.cancelling { " [cancelling]" } else { "" };
-            let _ = writeln!(
-                out,
-                "    #{:<4} {:<26} {:>4}s  {}  [{}]{cancelling_tag}",
-                j.id,
-                mode_str,
-                elapsed,
-                collapse_whitespace(&j.label),
-                short_cwd(&j.cwd)
-            );
+    let mut out = String::new();
+    for (idx, (host, result)) in statuses.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match result {
+            Ok(snap) => status::render_status(&mut out, host, snap, now, opts),
+            Err(e) => status::render_unreachable(&mut out, host, e, opts),
         }
     }
-
-    if !snap.queued.is_empty() {
-        let _ = writeln!(out, "  QUEUED:");
-        for (pos, j) in snap.queued.iter().enumerate() {
-            let waited = now.saturating_sub(j.submitted_at);
-            let mut meta = j.mode.display_short(j.effective_cpus);
-            if j.mem_mb > 0 {
-                meta.push_str(&format!(" {}", format_mem_mb(j.mem_mb)));
-            }
-            if !j.locks.is_empty() {
-                meta.push_str(&format!(" [{}]", j.locks.join(",")));
-            }
-            if !j.after.is_empty() {
-                let deps: Vec<String> = j.after.iter().map(|d| format!("#{d}")).collect();
-                meta.push_str(&format!(" after={}", deps.join(",")));
-            }
-            if !j.after_any.is_empty() {
-                let deps: Vec<String> = j.after_any.iter().map(|d| format!("#{d}")).collect();
-                meta.push_str(&format!(" after-any={}", deps.join(",")));
-            }
-            let waiting_tag = j
-                .waiting_on
-                .as_deref()
-                .map(|w| format!("  (waiting on {w})"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "    pos {}  #{:<4} {:<26} prio={:<3} wait={}s  {}{waiting_tag}",
-                pos + 1,
-                j.id,
-                meta,
-                j.priority,
-                waited,
-                collapse_whitespace(&j.label)
-            );
-        }
-    }
-
-    if !snap.recent.is_empty() {
-        let _ = writeln!(out, "  RECENT (last {}):", snap.recent.len().min(5));
-        for j in snap.recent.iter().take(5) {
-            let dur = match (j.started_at, j.finished_at) {
-                (Some(s), Some(f)) => format!("{}s", f.saturating_sub(s)),
-                _ => "-".to_string(),
-            };
-            let code = j
-                .exit_code
-                .filter(|_| j.state != JobState::Cancelled)
-                .map(|c| format!("exit={c}"))
-                .unwrap_or_else(|| j.state.as_str().to_string());
-            let reason_tag = j
-                .cancel_reason
-                .as_deref()
-                .filter(|_| j.state == JobState::Cancelled)
-                .map(|r| format!(" ({r})"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "    #{:<4} {:<15} {:>5}  {:<10} {}{reason_tag}",
-                j.id,
-                j.mode.display_short(j.effective_cpus),
-                dur,
-                code,
-                collapse_whitespace(&j.label)
-            );
-        }
-    }
+    out
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+fn watch_status(cfg: EffectiveConfig, host: Option<String>, all: bool, interval: f64) -> i32 {
+    if status::terminal_size().is_none() {
+        return run_watch_loop(cfg, host, all, interval, None);
+    }
+    sys::install_shutdown_signal_handlers();
+    sys::ignore_terminal_suspend();
+    let keys = sys::KeyInput::open();
+    out_print!("{}", status::ENTER_WATCH_SCREEN);
+    let code = run_watch_loop(cfg, host, all, interval, keys.as_ref());
+    out_print!("{}", status::LEAVE_WATCH_SCREEN);
+    code
 }
 
-fn short_cwd(cwd: &str) -> String {
-    if cwd.is_empty() {
-        return "-".to_string();
+fn run_watch_loop(
+    cfg: EffectiveConfig,
+    host: Option<String>,
+    all: bool,
+    interval: f64,
+    keys: Option<&sys::KeyInput>,
+) -> i32 {
+    const POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+    // Fetch on a separate thread so a slow SSH poll doesn't delay resize redraws or quitting.
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        while sender
+            .send(fetch_status(&cfg, host.as_deref(), all))
+            .is_ok()
+        {
+            thread::sleep(Duration::from_secs_f64(interval));
+        }
+    });
+
+    let mut statuses: Option<HostStatuses> = None;
+    let mut drawn_size = None;
+    while !sys::shutdown_signal_received() {
+        if keys.is_some_and(|keys| keys.pressed(b'q')) {
+            return 0;
+        }
+        match receiver.recv_timeout(POLL_INTERVAL) {
+            Ok(latest) => statuses = Some(latest),
+            Err(RecvTimeoutError::Timeout) if status::terminal_size() != drawn_size => {}
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return 1,
+        }
+        if let Some(statuses) = &statuses {
+            let term = status::terminal_size();
+            let frame = format_statuses(statuses, term);
+            let color = status::should_color();
+            out_print!(
+                "{}",
+                status::format_watch_frame(&frame, interval, term, color)
+            );
+            drawn_size = term;
+        }
     }
-    let home = config::home_dir().display().to_string();
-    if cwd == home {
-        "~".to_string()
-    } else if let Some(rest) = cwd.strip_prefix(&home)
-        && rest.starts_with('/')
-    {
-        format!("~{rest}")
-    } else {
-        cwd.to_string()
-    }
+    130
 }
 
 const HELP_PAUSE: &str = "\

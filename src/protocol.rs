@@ -75,10 +75,10 @@ impl Mode {
 
     pub fn display_short(self, effective_cpus: u32) -> String {
         match self {
-            Self::Shared { .. } if effective_cpus > 0 => format!("shared({effective_cpus}c)"),
-            Self::Shared { .. } => "shared".to_string(),
-            Self::Exclusive { cpus: Some(_) } => format!("exclusive({effective_cpus}c)"),
-            Self::Exclusive { cpus: None } => "exclusive".to_string(),
+            Self::Shared { .. } if effective_cpus > 0 => effective_cpus.to_string(),
+            Self::Shared { .. } => "-".to_string(),
+            Self::Exclusive { cpus: Some(_) } => format!("excl {effective_cpus}"),
+            Self::Exclusive { cpus: None } => "excl".to_string(),
         }
     }
 }
@@ -186,6 +186,8 @@ pub struct StatusSnapshot {
     pub version: String,
     pub daemon_pid: u32,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
     pub allow_submit: bool,
     pub paused: bool,
     pub uptime_secs: u64,
