@@ -6,14 +6,15 @@ use crate::protocol::{
 };
 use crate::runner::{self, SpawnSpec};
 use crate::scheduler::{
-    EnqueueSpec, GrantEvent, MAX_HISTORY, ManagedGrant, Scheduler, SchedulerConfig, SideEffects,
+    EnqueueSpec, GrantEvent, KillTarget, MAX_HISTORY, ManagedGrant, Scheduler, SchedulerConfig,
+    SideEffects,
 };
-use crate::sys::{self, FileId, FileLock};
+use crate::sys::{self, FileId, FileLock, JobTarget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -71,6 +72,19 @@ impl Drop for ManagedWorkerGuard {
     }
 }
 
+struct TeardownGuard {
+    state: Arc<DaemonState>,
+    job_id: JobId,
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        let mut sched = self.state.scheduler.lock().unwrap();
+        sched.report_teardown_done(self.job_id);
+        self.state.job_done_cv.notify_all();
+    }
+}
+
 fn summary_rank(state: JobState) -> u8 {
     match state {
         JobState::Queued => 0,
@@ -111,24 +125,7 @@ struct WakeupPipe {
 
 impl WakeupPipe {
     fn new() -> io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                let fdflags = libc::fcntl(fd, libc::F_GETFD);
-                if fdflags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
-                }
-            }
-        }
+        let (read_fd, write_fd) = sys::create_pipe(true, true)?;
         Ok(Self { read_fd, write_fd })
     }
 
@@ -317,28 +314,50 @@ impl DaemonState {
                     Ok(mut child) => {
                         let pid = child.id();
                         let start_time = sys::process_start_time(pid);
-                        let reg_effects = st_worker
-                            .scheduler
-                            .lock()
-                            .unwrap()
-                            .register_child_pgid(job_id, pid, start_time);
+                        let reg_effects = st_worker.scheduler.lock().unwrap().register_child_pgid(
+                            job_id,
+                            pid,
+                            start_time,
+                            Some(pid),
+                        );
                         st_worker.apply_deferred_effects(reg_effects);
+                        // Wait without reaping (`WNOWAIT`) so the root zombie keeps its PID, PGID,
+                        // and SID pinned while teardown runs. On Linux without `/proc`
+                        // (`start_time.is_none()`), skip holding the zombie across teardown because
+                        // `kill(-pgid, 0)` still reports 0 for an unreaped zombie; `finish_and_notify`
+                        // still holds slots/locks until teardown completes.
+                        let skip_nowait = cfg!(target_os = "linux") && start_time.is_none();
+                        let nowait_err = if skip_nowait {
+                            None
+                        } else {
+                            match sys::wait_child_exit_nowait(pid) {
+                                Ok(()) => {
+                                    let mut sched = st_worker.scheduler.lock().unwrap();
+                                    sched.report_managed_root_exited(job_id);
+                                    while sched.is_teardown_in_progress(job_id) {
+                                        sched = st_worker.job_done_cv.wait(sched).unwrap();
+                                    }
+                                    None
+                                }
+                                Err(e) => Some(e),
+                            }
+                        };
                         let code = match child.wait() {
                             Ok(status) => runner::status_to_code(status),
                             Err(e) => {
+                                let detail = nowait_err.unwrap_or(e);
                                 if let Ok(mut f) = sys::create_private_file(&err_path, true) {
-                                    let _ = writeln!(f, "[ration] wait failed: {e}");
+                                    let _ = writeln!(f, "[ration] wait failed: {detail}");
                                 }
                                 1
                             }
                         };
-                        let cancelling_pgid = st_worker
-                            .scheduler
-                            .lock()
-                            .unwrap()
-                            .cancelling_child_pgid(job_id);
-                        if let Some(pgid) = cancelling_pgid {
-                            sys::wait_pgrp_gone(pgid, Duration::from_millis(3200));
+                        if skip_nowait {
+                            st_worker
+                                .scheduler
+                                .lock()
+                                .unwrap()
+                                .report_managed_root_exited(job_id);
                         }
                         st_worker.finish_and_notify(job_id, Some(code), None);
                     }
@@ -367,12 +386,26 @@ impl DaemonState {
         }
     }
 
-    /// Execute deferred side effects outside the scheduler mutex:
-    /// 1. Persist ID counter and job summaries.
-    /// 2. Notify running foreground leases over their lease sockets (keeping streams open for `Release`).
-    /// 3. Drop cancelled pending managed specs and terminate cancelled/orphaned PGIDs asynchronously.
-    /// 4. Deliver deferred `GrantEvent`s and spawn dispatched managed workers.
-    /// 5. Prune evicted log files.
+    fn run_teardown_sync(self: &Arc<Self>, target: KillTarget, grace: Duration) {
+        let _guard = TeardownGuard {
+            state: Arc::clone(self),
+            job_id: target.job_id,
+        };
+        sys::kill_job_graceful(target.target, grace, Some(&self.shutdown), target.wake_pid);
+    }
+
+    fn spawn_teardown(self: &Arc<Self>, target: KillTarget, grace: Duration) {
+        let st_kill = Arc::clone(self);
+        if thread::Builder::new()
+            .name(format!("ration-kill-{}", target.job_id))
+            .spawn(move || st_kill.run_teardown_sync(target, grace))
+            .is_err()
+        {
+            self.run_teardown_sync(target, grace);
+        }
+    }
+
+    /// Execute deferred side effects outside the scheduler mutex.
     fn apply_deferred_effects(self: &Arc<Self>, effects: SideEffects) {
         if let Some(next_id) = effects.next_id {
             self.persist_next_id(next_id);
@@ -380,9 +413,32 @@ impl DaemonState {
         for summary in &effects.persist_summaries {
             self.persist_summary(summary);
         }
+        let kill_grace = if self.shutdown.load(Ordering::SeqCst) {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(3)
+        };
         for (job_id, reason) in effects.cancel_lease_ids {
-            if let Some(mut stream) = self.lease_cancel_streams.lock().unwrap().remove(&job_id) {
-                let _ = write_response(&mut stream, &Response::Cancelled { job_id, reason });
+            let mut stream = self.lease_cancel_streams.lock().unwrap().remove(&job_id);
+            let sent = stream.as_mut().is_some_and(|s| {
+                write_response(
+                    s,
+                    &Response::Cancelled {
+                        job_id,
+                        reason: reason.clone(),
+                    },
+                )
+                .is_ok()
+            });
+            if !sent {
+                let target = self
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .begin_disconnect_teardown(job_id, &reason);
+                if let Some(target) = target {
+                    self.spawn_teardown(target, kill_grace);
+                }
             }
         }
         if !effects.cancelled_managed_ids.is_empty() {
@@ -391,18 +447,11 @@ impl DaemonState {
                 pending.remove(&job_id);
             }
         }
-        let kill_grace = if self.shutdown.load(Ordering::SeqCst) {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(3)
-        };
         for target in effects.kill_targets {
-            let _ = thread::Builder::new().spawn(move || {
-                sys::kill_pgrp_graceful_and_wake(target.pgid, target.wake_pid, kill_grace);
-            });
+            self.spawn_teardown(target, kill_grace);
         }
-        for pid in effects.wake_pids {
-            sys::signal_pid(pid, libc::SIGCONT);
+        for (pid, start_time) in effects.wake_pids {
+            sys::signal_verified_pid(pid, start_time, libc::SIGCONT);
         }
         let mut dead_grants = Vec::new();
         for n in effects.notifications {
@@ -427,10 +476,11 @@ impl DaemonState {
         self.apply_deferred_effects(plan.effects);
         self.job_done_cv.notify_all();
 
-        // Wait until managed workers finish reaping children and persisting Cancelled summaries.
+        // Wait until managed workers and any active teardowns finish before exiting.
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut sched = self.scheduler.lock().unwrap();
-        while self.active_managed_workers.load(Ordering::SeqCst) > 0 {
+        while self.active_managed_workers.load(Ordering::SeqCst) > 0 || sched.has_active_teardowns()
+        {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
@@ -449,12 +499,14 @@ impl DaemonState {
         exit_code: Option<i32>,
         cancel_reason: Option<&str>,
     ) -> Option<String> {
+        let (changed, reason, effects) = {
+            let mut sched = self.scheduler.lock().unwrap();
+            while sched.is_teardown_in_progress(job_id) {
+                sched = self.job_done_cv.wait(sched).unwrap();
+            }
+            sched.finish(job_id, exit_code, cancel_reason)
+        };
         self.lease_cancel_streams.lock().unwrap().remove(&job_id);
-        let (changed, reason, effects) =
-            self.scheduler
-                .lock()
-                .unwrap()
-                .finish(job_id, exit_code, cancel_reason);
         self.apply_deferred_effects(effects);
         if changed {
             self.job_done_cv.notify_all();
@@ -1318,9 +1370,11 @@ fn handle_acquire(
     args: AcquireArgs,
 ) {
     let (tx, rx) = mpsc::sync_channel(1);
-    // Pids from a client in another PID namespace mean nothing here, so never signal them.
+    // Use `peer_pid` (kernel-verified in the daemon's PID namespace) for wakeups, while gating
+    // `RegisterPid` on `pid_matches_peer` so cross-PID-namespace child PIDs fail closed.
     let peer_pid = sys::peer_pid(&stream);
-    let same_pid_ns = peer_pid.is_none_or(|pid| pid == args.client_pid);
+    let pid_matches_peer = peer_pid.is_some_and(|pid| pid == args.client_pid);
+    let client_start_time = peer_pid.and_then(sys::process_start_time);
     let spec = EnqueueSpec {
         mode: args.mode,
         priority: args.priority,
@@ -1328,7 +1382,8 @@ fn handle_acquire(
         label: args.label,
         cwd: args.cwd,
         cmd: args.cmd,
-        pid: same_pid_ns.then_some(args.client_pid),
+        pid: peer_pid,
+        client_start_time,
         mem_mb: args.mem_mb,
         locks: args.locks,
         after: args.after,
@@ -1345,12 +1400,14 @@ fn handle_acquire(
     };
     let job_id = enq.job_id;
 
-    if let Ok(cancel_clone) = stream.try_clone() {
+    if let Ok(cancel_stream) = stream.try_clone() {
+        // Bound cancel notification writes so a non-reading client cannot stall the main loop.
+        let _ = cancel_stream.set_write_timeout(Some(Duration::from_millis(200)));
         state
             .lease_cancel_streams
             .lock()
             .unwrap()
-            .insert(job_id, cancel_clone);
+            .insert(job_id, cancel_stream);
     }
 
     if !enq.granted_now {
@@ -1366,54 +1423,66 @@ fn handle_acquire(
 
     state.apply_deferred_effects(enq.effects);
 
-    let st_watch = Arc::clone(&state);
     let Ok(mut ack_stream) = stream.try_clone() else {
-        state.finish_and_notify(job_id, None, Some("client disconnected"));
+        state.finish_and_notify(job_id, None, Some("socket clone failed"));
         return;
     };
+    let st_watch = Arc::clone(&state);
     let watch_guard = ConnectionGuard::new(Arc::clone(&state));
     thread::spawn(move || {
         let _watch_guard = watch_guard;
+        let run_disconnect = |reason: &str| {
+            let target = st_watch
+                .scheduler
+                .lock()
+                .unwrap()
+                .begin_disconnect_teardown(job_id, reason);
+            if let Some(target) = target {
+                st_watch.run_teardown_sync(target, Duration::from_secs(2));
+            }
+            st_watch.finish_and_notify(job_id, None, Some(reason));
+        };
         let mut buf = String::new();
         loop {
             buf.clear();
             match read_bounded_line(&mut reader, &mut buf, MAX_WIRE_LINE_BYTES) {
                 Ok(0) | Err(_) => {
-                    // Client crashed / SIGKILL'd: kill any orphaned child process group
+                    // Client crashed / SIGKILL'd: kill any orphaned child process tree
                     // synchronously before releasing slots.
-                    let orphan_pgid = st_watch
-                        .scheduler
-                        .lock()
-                        .unwrap()
-                        .mark_running_cancelling(job_id, "client disconnected");
-                    if let Some(pgid) = orphan_pgid {
-                        sys::kill_pgrp_graceful(pgid, Duration::from_secs(2));
-                    }
-                    st_watch.finish_and_notify(job_id, None, Some("client disconnected"));
+                    run_disconnect("client disconnected");
                     break;
                 }
                 Ok(_) => match serde_json::from_str::<Request>(buf.trim()) {
                     Ok(Request::RegisterPid { child_pid }) => {
-                        let owned_by_peer =
-                            peer_pid.is_some_and(|ppid| sys::process_ppid(child_pid) == Some(ppid));
-                        if same_pid_ns && owned_by_peer && sys::verify_is_pgrp_leader(child_pid) {
-                            let effects = st_watch
-                                .scheduler
-                                .lock()
-                                .unwrap()
-                                .register_child_pgid(job_id, child_pid, None);
+                        let verified = if pid_matches_peer && child_pid != std::process::id() {
+                            peer_pid.zip(client_start_time).and_then(
+                                |(ppid, expected_client_start)| {
+                                    if sys::process_start_time(ppid) != Some(expected_client_start)
+                                    {
+                                        return None;
+                                    }
+                                    let info = sys::read_proc_info(child_pid)?;
+                                    (!info.is_zombie
+                                        && info.ppid == ppid
+                                        && info.pgid == child_pid
+                                        && sys::can_signal_pgrp(child_pid))
+                                    .then_some((info.start_time, info.sid))
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some((start_time, sid)) = verified {
+                            let effects = st_watch.scheduler.lock().unwrap().register_child_pgid(
+                                job_id,
+                                child_pid,
+                                Some(start_time),
+                                (sid > 0).then_some(sid),
+                            );
                             st_watch.apply_deferred_effects(effects);
                         }
                     }
                     Ok(Request::Release { exit_code }) => {
-                        let cancelling_pgid = st_watch
-                            .scheduler
-                            .lock()
-                            .unwrap()
-                            .cancelling_child_pgid(job_id);
-                        if let Some(pgid) = cancelling_pgid {
-                            sys::wait_pgrp_gone(pgid, Duration::from_millis(3200));
-                        }
                         let cancel_reason = st_watch.finish_and_notify(job_id, exit_code, None);
                         let reply = match cancel_reason {
                             Some(reason) => Response::Cancelled { job_id, reason },
@@ -1425,7 +1494,7 @@ fn handle_acquire(
                         break;
                     }
                     _ => {
-                        st_watch.finish_and_notify(job_id, None, None);
+                        run_disconnect("invalid lease message");
                         break;
                     }
                 },
@@ -1532,6 +1601,7 @@ fn handle_submit(state: Arc<DaemonState>, stream: &mut UnixStream, args: SubmitA
         cwd: args.cwd.clone(),
         cmd: cmd_display,
         pid: None,
+        client_start_time: None,
         mem_mb: args.mem_mb,
         locks: args.locks,
         after: args.after,
@@ -2030,17 +2100,24 @@ fn parse_log_job_id(name: &std::ffi::OsStr) -> Option<JobId> {
     id_str.parse::<JobId>().ok()
 }
 
-fn matching_live_orphan(summary: &JobSummary) -> Option<u32> {
+fn matching_live_orphan(summary: &JobSummary) -> Option<JobTarget> {
     let pid = summary.pid?;
     let expected_start = summary.pid_start_time?;
-    if !sys::verify_is_pgrp_leader(pid) || sys::process_start_time(pid) != Some(expected_start) {
+    // Skip leaderless sessions (root already gone/reaped) to avoid SID-reuse kills.
+    let info = sys::read_proc_info(pid)?;
+    if info.is_zombie
+        || info.start_time != expected_start
+        || info.pgid != pid
+        || unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+    {
         return None;
     }
-    // Confirm the process is still alive and signallable by this user.
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return None;
-    }
-    Some(pid)
+    Some(JobTarget {
+        root_pid: pid,
+        root_start_time: Some(expected_start),
+        root_sid: (info.sid == pid).then_some(pid),
+        pinned: false,
+    })
 }
 
 /// Read persisted terminal job summaries from `logs_dir` without modifying files or starting a daemon.
@@ -2087,8 +2164,8 @@ fn load_and_prune_history(logs_dir: &Path) -> (Vec<JobSummary>, JobId) {
         {
             match summary.state {
                 JobState::Running => {
-                    if let Some(pid) = matching_live_orphan(&summary) {
-                        orphans_to_kill.push(pid);
+                    if let Some(target) = matching_live_orphan(&summary) {
+                        orphans_to_kill.push(target);
                         summary.state = JobState::Cancelled;
                         summary.finished_at = Some(now);
                         summary.cancel_reason =
@@ -2116,9 +2193,9 @@ fn load_and_prune_history(logs_dir: &Path) -> (Vec<JobSummary>, JobId) {
     // Terminate surviving submitted orphans before returning so no new job runs alongside them.
     let kill_handles: Vec<_> = orphans_to_kill
         .into_iter()
-        .map(|pid| {
+        .map(|target| {
             thread::spawn(move || {
-                sys::kill_pgrp_graceful(pid, Duration::from_secs(2));
+                sys::kill_job_graceful(target, Duration::from_secs(2), None, None);
             })
         })
         .collect();

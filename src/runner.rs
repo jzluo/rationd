@@ -1,7 +1,7 @@
 use crate::config::{self, ResolvedQos};
 use crate::cpuset;
 use crate::protocol::{JobId, Mode};
-use crate::sys::{self, ForegroundSignalGuard, TtyForegroundGuard};
+use crate::sys::{self, ForegroundSignalGuard, JobTarget, TtyForegroundGuard};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
@@ -304,7 +304,7 @@ fn apply_cwd_and_coordination_paths(
     Ok(())
 }
 
-fn build_command(spec: &SpawnSpec<'_>) -> io::Result<Command> {
+fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command> {
     let (inner_prog, inner_args) =
         resolve_program_and_args(spec.argv, spec.shell, spec.env, spec.set_env)?;
     let (mut cmd, min_nice) = wrap_with_qos(spec.qos, &inner_prog, &inner_args)?;
@@ -384,7 +384,7 @@ fn build_command(spec: &SpawnSpec<'_>) -> io::Result<Command> {
         }
     }
 
-    sys::configure_child_process(&mut cmd, spec.assigned_cpus, min_nice);
+    sys::configure_child_process(&mut cmd, new_session, spec.assigned_cpus, min_nice);
     Ok(cmd)
 }
 
@@ -414,12 +414,17 @@ fn wrap_with_qos(
     Ok((c, min_nice))
 }
 
-pub fn run_foreground<F>(spec: &SpawnSpec<'_>, on_spawn: F) -> io::Result<i32>
+pub fn run_foreground<F, E>(
+    spec: &SpawnSpec<'_>,
+    on_spawn: F,
+    on_child_exited: E,
+) -> io::Result<i32>
 where
-    F: FnOnce(u32),
+    F: FnOnce(u32, Option<u64>, Option<u32>),
+    E: FnOnce(),
 {
-    let cmd = build_command(spec)?;
-    run_foreground_cmd(cmd, on_spawn)
+    let cmd = build_command(spec, false)?;
+    run_foreground_cmd(cmd, on_spawn, on_child_exited)
 }
 
 /// Run a nested foreground command in the caller's process group without modifying inherited
@@ -438,10 +443,12 @@ pub fn run_foreground_nested(
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let guard = ForegroundSignalGuard::install_before_spawn();
+    let guard = ForegroundSignalGuard::install_for_shared_pgrp();
     let mut child = cmd.spawn()?;
     guard.attach_shared_pgrp_pid(child.id());
     let status = child.wait()?;
+    // Clear the reaped child PID immediately so a late signal cannot hit a reused PID.
+    drop(guard);
     let code = status_to_code(status);
     if let Some(sig) = ForegroundSignalGuard::received_signal()
         && code == 0
@@ -451,38 +458,67 @@ pub fn run_foreground_nested(
     Ok(code)
 }
 
-fn run_foreground_cmd<F>(mut cmd: Command, on_spawn: F) -> io::Result<i32>
+fn run_foreground_cmd<F, E>(mut cmd: Command, on_spawn: F, on_child_exited: E) -> io::Result<i32>
 where
-    F: FnOnce(u32),
+    F: FnOnce(u32, Option<u64>, Option<u32>),
+    E: FnOnce(),
 {
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    // Install signal handlers before spawn so a signal during spawn cannot orphan the child.
-    let guard = ForegroundSignalGuard::install_before_spawn();
+    // Keep `guard` and `tty` alive through post-exit cleanup so a second signal cannot kill `ration`.
+    let mut guard = ForegroundSignalGuard::install_before_spawn();
     let mut tty = TtyForegroundGuard::install(&mut cmd);
     let child = cmd.spawn()?;
     let pid = child.id();
-    guard.attach_child(pid);
-    on_spawn(pid);
+    let child_info = sys::read_proc_info(pid);
+    let start_time = child_info.map(|p| p.start_time);
+    let child_sid = child_info.and_then(|p| (p.sid > 0).then_some(p.sid));
+    guard.attach_child(pid, start_time, child_sid);
+    on_spawn(pid, start_time, child_sid);
 
     let (status, tty_killed) = match &mut tty {
         Some(tty) => (tty.wait_child(pid)?, false),
         None => sys::wait_child_without_tty(pid)?,
     };
 
-    // A signalled job holds its lease until its whole process group is gone, so the slots and
-    // locks aren't handed to the next job while descendants are still shutting down.
-    if tty_killed
-        || ForegroundSignalGuard::received_signal().is_some()
-        || matches!(
+    // Stop signal forwarding before waiting on teardown so late signals cannot re-send SIGTERM
+    // during grace, while keeping handlers installed until cleanup finishes.
+    let forwarded_tree = guard.take_forwarded_tree();
+    on_child_exited();
+
+    if !tty_killed {
+        if ForegroundSignalGuard::received_signal().is_some() {
+            if let Some(mut tree) = forwarded_tree {
+                tree.unpin_root();
+                let unpinned = JobTarget {
+                    root_pid: pid,
+                    root_start_time: start_time,
+                    root_sid: child_sid,
+                    pinned: false,
+                };
+                sys::terminate_job(
+                    Some(tree),
+                    unpinned,
+                    false,
+                    Duration::from_millis(3200),
+                    None,
+                    None,
+                );
+            } else {
+                sys::wait_pgrp_gone(pid, Duration::from_millis(3200));
+            }
+        } else if matches!(
             status.signal(),
             Some(libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
-        )
-    {
-        sys::wait_pgrp_gone(pid, Duration::from_millis(3200));
+        ) {
+            sys::wait_pgrp_gone(pid, Duration::from_millis(3200));
+        }
     }
+
+    drop(tty);
+    drop(guard);
 
     let code = status_to_code(status);
 
@@ -505,7 +541,7 @@ pub fn spawn_managed(
     let out_file = sys::create_private_file(stdout_path, false)?;
     let err_file = sys::create_private_file(stderr_path, false)?;
 
-    let mut cmd = build_command(spec)?;
+    let mut cmd = build_command(spec, true)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));

@@ -4,12 +4,12 @@ use crate::protocol::{
     StatusSnapshot, read_bounded_byte_line, read_bounded_line,
 };
 use crate::runner::{self, SpawnSpec};
-use crate::sys::{self, FileLock};
+use crate::sys::{self, FileLock, JobTarget};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -944,7 +944,7 @@ impl RemoteRpcSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Put ssh in its own process group so teardown also kills ProxyCommand children and closes pipes.
-        sys::configure_child_process(&mut cmd, &[], None);
+        sys::configure_child_process(&mut cmd, false, &[], None);
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("failed to invoke ssh for host '{host_name}': {e}");
@@ -1583,7 +1583,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         set_env: &opts.set_env,
                     };
                     return finish_direct(
-                        runner::run_foreground(&spec, |_| {}),
+                        runner::run_foreground(&spec, |_, _, _| {}, || {}),
                         opts.argv.first().map(String::as_str),
                         opts.shell.is_some(),
                     );
@@ -1712,12 +1712,16 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     #[derive(Default)]
     struct LeaseWatchState {
         child_pid: Option<u32>,
+        child_start_time: Option<u64>,
+        child_sid: Option<u32>,
         exited: bool,
         killing: bool,
     }
 
-    // Watch the lease socket while the child runs so a daemon cancellation still terminates the
-    // child group when the daemon cannot signal it directly (e.g. across a PID namespace).
+    // Watch the lease socket while the child runs: for cross-PID-namespace clients (where the
+    // daemon cannot verify `RegisterPid`), a live `Response::Cancelled` drives local teardown.
+    // For same-PID-namespace leases the daemon owns teardown and sends `Response::Cancelled` in
+    // the `Release` reply after `exited` is already true.
     let watch_state = Arc::new((Mutex::new(LeaseWatchState::default()), Condvar::new()));
     let watch_state_thread = Arc::clone(&watch_state);
     let lease_reader = thread::spawn(move || {
@@ -1733,15 +1737,26 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                     while st.child_pid.is_none() && !st.exited {
                         st = cv.wait(st).unwrap();
                     }
-                    let pid = if !st.exited {
+                    let target = if !st.exited {
                         st.killing = true;
                         st.child_pid
+                            .map(|pid| (pid, st.child_start_time, st.child_sid))
                     } else {
                         None
                     };
                     drop(st);
-                    if let Some(pid) = pid {
-                        sys::kill_pgrp_graceful(pid, Duration::from_secs(3));
+                    if let Some((pid, start_time, sid)) = target {
+                        sys::kill_job_graceful(
+                            JobTarget {
+                                root_pid: pid,
+                                root_start_time: start_time,
+                                root_sid: sid,
+                                pinned: false,
+                            },
+                            Duration::from_secs(3),
+                            None,
+                            None,
+                        );
                         let mut st = lock.lock().unwrap();
                         st.killing = false;
                         cv.notify_all();
@@ -1752,17 +1767,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         cancelled
     });
 
-    let run_res = runner::run_foreground(&spec, |child_pid| {
-        {
-            let (lock, cv) = &*watch_state;
-            let mut st = lock.lock().unwrap();
-            st.child_pid = Some(child_pid);
-            cv.notify_all();
-        }
-        let _ = write_request(&mut stream, &Request::RegisterPid { child_pid });
-    });
-
-    {
+    let mark_exited_and_wait = || {
         let (lock, cv) = &*watch_state;
         let mut st = lock.lock().unwrap();
         st.exited = true;
@@ -1770,7 +1775,23 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         while st.killing {
             st = cv.wait(st).unwrap();
         }
-    }
+    };
+    let run_res = runner::run_foreground(
+        &spec,
+        |child_pid, child_start_time, child_sid| {
+            {
+                let (lock, cv) = &*watch_state;
+                let mut st = lock.lock().unwrap();
+                st.child_pid = Some(child_pid);
+                st.child_start_time = child_start_time;
+                st.child_sid = child_sid;
+                cv.notify_all();
+            }
+            let _ = write_request(&mut stream, &Request::RegisterPid { child_pid });
+        },
+        mark_exited_and_wait,
+    );
+    mark_exited_and_wait();
 
     let code = match run_res {
         Ok(c) => c,
@@ -2030,20 +2051,7 @@ fn spawn_stdin_relay(
     mut ssh_stdin: std::process::ChildStdin,
     prefix: Vec<u8>,
 ) -> Option<(OwnedFd, thread::JoinHandle<()>)> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let stop_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let stop_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [stop_rd.as_raw_fd(), stop_wr.as_raw_fd()] {
-        unsafe {
-            let fdflags = libc::fcntl(fd, libc::F_GETFD);
-            if fdflags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
-            }
-        }
-    }
+    let (stop_rd, stop_wr) = sys::create_pipe(false, false).ok()?;
     let handle = thread::spawn(move || {
         // Write the framed payload inside the relay thread so large payloads (>64 KiB pipe buffer)
         // never block `child.wait()` if ssh exits early.
@@ -2137,7 +2145,7 @@ fn run_ssh_foreground(
 
     // Keep ssh in ration's process group (not via TtyForegroundGuard) so Ctrl-C reaches both:
     // OpenSSH traps SIGINT and exits 255, so ration must see the signal to preserve exit 130.
-    let guard = sys::ForegroundSignalGuard::install_before_spawn();
+    let guard = sys::ForegroundSignalGuard::install_for_shared_pgrp();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn ssh for '{host_name}': {e}"))?;
@@ -2154,6 +2162,8 @@ fn run_ssh_foreground(
     let status = child
         .wait()
         .map_err(|e| format!("ssh wait failed for '{host_name}': {e}"));
+    // Clear the reaped ssh PID before joining the stdin relay so a late signal cannot hit a reused PID.
+    guard.clear_shared_pgrp_pid();
     if let Some((stop_wr, handle)) = relay {
         drop(stop_wr);
         let _ = handle.join();

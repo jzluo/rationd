@@ -1,7 +1,7 @@
 use crate::config::{ResolvedQos, default_budget_cpus, format_mem_mb, format_mem_mb_exact};
 use crate::cpuset::{self, CpuPool};
 use crate::protocol::{JobId, JobOrigin, JobState, JobSummary, Mode, StatusSnapshot};
-use crate::sys::{HardwareInfo, now_unix_secs};
+use crate::sys::{HardwareInfo, JobTarget, now_unix_secs};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -38,25 +38,18 @@ pub struct ManagedGrant {
     pub explicit_cpu_cap: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KillTarget {
-    pub pgid: u32,
-    pub wake_pid: Option<u32>,
+    pub job_id: JobId,
+    pub target: JobTarget,
+    pub wake_pid: Option<(u32, u64)>,
 }
 
-/// Side effects to execute outside the scheduler mutex (in order):
-/// 1. `next_id` / `persist_summaries` (persist ID counter and job metadata)
-/// 2. `cancel_lease_ids` (write `Response::Cancelled` to running foreground lease sockets)
-/// 3. `cancelled_managed_ids` (drop pending managed specs that never started)
-/// 4. `kill_targets` (`SIGTERM` -> `SIGKILL`, waking a stopped lease client if any)
-/// 5. `wake_pids` (`SIGCONT` for stopped lease clients without a registered child PGID)
-/// 6. `notifications` (`GrantEvent::Granted` / `Cancelled` for queued foreground leases)
-/// 7. `managed_grants` (spawn newly dispatched managed workers)
-/// 8. `evicted_log_ids` (delete evicted log/summary files)
+/// Deferred side effects executed outside the scheduler mutex by `DaemonState::apply_deferred_effects`.
 #[derive(Debug, Default)]
 pub struct SideEffects {
     pub kill_targets: Vec<KillTarget>,
-    pub wake_pids: Vec<u32>,
+    pub wake_pids: Vec<(u32, u64)>,
     pub cancel_lease_ids: Vec<(JobId, String)>,
     pub notifications: Vec<PendingNotification>,
     pub managed_grants: Vec<ManagedGrant>,
@@ -128,6 +121,7 @@ pub struct EnqueueSpec {
     pub cwd: String,
     pub cmd: String,
     pub pid: Option<u32>,
+    pub client_start_time: Option<u64>,
     pub mem_mb: u64,
     pub locks: Vec<String>,
     pub after: Vec<JobId>,
@@ -138,6 +132,7 @@ pub struct EnqueueSpec {
 #[derive(Debug, Clone)]
 struct WaitingJob {
     summary: JobSummary,
+    client_start_time: Option<u64>,
     /// Only currently active/queued upstream dependencies (immune to `recent` eviction / `clean`).
     pending_after: BTreeSet<JobId>,
     pending_after_any: BTreeSet<JobId>,
@@ -146,13 +141,43 @@ struct WaitingJob {
     tx: Option<SyncSender<GrantEvent>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownState {
+    None,
+    ClientOwned,
+    DaemonInProgress,
+    DaemonDone,
+}
+
 #[derive(Debug, Clone)]
 struct RunningJob {
     summary: JobSummary,
     client_pid: Option<u32>,
+    client_start_time: Option<u64>,
     child_pgid: Option<u32>,
+    child_sid: Option<u32>,
     deadline: Option<(u64, Instant)>,
     cancel_reason: Option<String>,
+    root_exited: bool,
+    teardown: TeardownState,
+}
+
+impl RunningJob {
+    fn kill_target(&self, job_id: JobId, pgid: u32) -> KillTarget {
+        let is_managed = self.summary.origin == JobOrigin::Managed;
+        KillTarget {
+            job_id,
+            target: JobTarget {
+                root_pid: pgid,
+                root_start_time: self.summary.pid_start_time,
+                root_sid: self.child_sid,
+                pinned: is_managed,
+            },
+            wake_pid: (!is_managed)
+                .then(|| self.client_pid.zip(self.client_start_time))
+                .flatten(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -242,6 +267,12 @@ impl Scheduler {
             queue: VecDeque::new(),
             recent: VecDeque::new(),
         }
+    }
+
+    pub fn has_active_teardowns(&self) -> bool {
+        self.running
+            .values()
+            .any(|r| r.teardown == TeardownState::DaemonInProgress)
     }
 
     pub fn allow_submit(&self) -> bool {
@@ -409,20 +440,51 @@ impl Scheduler {
         })
     }
 
-    /// Mark a running job as cancelling and return its child PGID if registered.
-    pub fn mark_running_cancelling(&mut self, job_id: JobId, reason: &str) -> Option<u32> {
+    fn start_daemon_teardown(&mut self, job_id: JobId) -> Option<KillTarget> {
         let job = self.running.get_mut(&job_id)?;
-        job.cancel_reason.get_or_insert_with(|| reason.to_string());
-        job.child_pgid
+        if job.teardown != TeardownState::None {
+            return None;
+        }
+        let pgid = job.child_pgid?;
+        job.teardown = TeardownState::DaemonInProgress;
+        Some(job.kill_target(job_id, pgid))
     }
 
-    /// Return the child PGID if `job_id` is currently running and marked as cancelled, so
-    /// the daemon can wait for surviving process-group grandchildren to exit before releasing slots.
-    pub fn cancelling_child_pgid(&self, job_id: JobId) -> Option<u32> {
+    /// Mark a running lease job as cancelling on client disconnect, failed cancel delivery, or
+    /// protocol error and return a kill target if the caller should run a daemon teardown.
+    pub fn begin_disconnect_teardown(&mut self, job_id: JobId, reason: &str) -> Option<KillTarget> {
+        let job = self.running.get_mut(&job_id)?;
+        job.cancel_reason.get_or_insert_with(|| reason.to_string());
+        if job.teardown == TeardownState::ClientOwned {
+            // Reclaim ownership from a disconnected/unnotifiable client so either an already
+            // registered `child_pgid` or a racing late `RegisterPid` can run daemon teardown.
+            job.teardown = TeardownState::None;
+        }
+        let mut target = self.start_daemon_teardown(job_id)?;
+        target.wake_pid = None;
+        Some(target)
+    }
+
+    /// Record that a managed job's root child exited (observed via `WNOWAIT`, still unreaped).
+    pub fn report_managed_root_exited(&mut self, job_id: JobId) {
+        if let Some(job) = self.running.get_mut(&job_id) {
+            job.root_exited = true;
+        }
+    }
+
+    /// Mark an in-flight daemon teardown as done so a waiting worker or lease `Release` can finish.
+    pub fn report_teardown_done(&mut self, job_id: JobId) {
+        if let Some(job) = self.running.get_mut(&job_id)
+            && job.teardown == TeardownState::DaemonInProgress
+        {
+            job.teardown = TeardownState::DaemonDone;
+        }
+    }
+
+    pub fn is_teardown_in_progress(&self, job_id: JobId) -> bool {
         self.running
             .get(&job_id)
-            .filter(|r| r.cancel_reason.is_some())
-            .and_then(|r| r.child_pgid)
+            .is_some_and(|r| r.teardown == TeardownState::DaemonInProgress)
     }
 
     /// Transition to shutdown: block new enqueues/dispatches, cancel queued jobs,
@@ -456,23 +518,26 @@ impl Scheduler {
             }
         }
 
+        let mut managed_to_kill = Vec::new();
         for running in self.running.values_mut() {
             match running.summary.origin {
                 JobOrigin::Managed => {
-                    cancelled_submitted += 1;
-                    running
-                        .cancel_reason
-                        .get_or_insert_with(|| reason.to_string());
-                    if let Some(pgid) = running.child_pgid {
-                        effects.kill_targets.push(KillTarget {
-                            pgid,
-                            wake_pid: None,
-                        });
+                    if !running.root_exited || running.teardown == TeardownState::DaemonInProgress {
+                        cancelled_submitted += 1;
+                        running
+                            .cancel_reason
+                            .get_or_insert_with(|| reason.to_string());
+                        managed_to_kill.push(running.summary.id);
                     }
                 }
                 JobOrigin::Lease => {
                     running_foreground += 1;
                 }
+            }
+        }
+        for job_id in managed_to_kill {
+            if let Some(target) = self.start_daemon_teardown(job_id) {
+                effects.kill_targets.push(target);
             }
         }
 
@@ -652,6 +717,7 @@ impl Scheduler {
 
         let waiter = WaitingJob {
             summary,
+            client_start_time: spec.client_start_time,
             pending_after,
             pending_after_any,
             dep_failed_reason: None,
@@ -842,10 +908,10 @@ impl Scheduler {
         if waiter.summary.origin == JobOrigin::Managed {
             effects.persist_summaries.push(waiter.summary.clone());
         }
-        let client_pid = if waiter.summary.origin == JobOrigin::Lease {
-            waiter.summary.pid
+        let (client_pid, client_start_time) = if waiter.summary.origin == JobOrigin::Lease {
+            (waiter.summary.pid, waiter.client_start_time)
         } else {
-            None
+            (None, None)
         };
         let deadline = waiter.time_limit_secs.and_then(|s| {
             Instant::now()
@@ -857,9 +923,13 @@ impl Scheduler {
             RunningJob {
                 summary: waiter.summary,
                 client_pid,
+                client_start_time,
                 child_pgid: None,
+                child_sid: None,
                 deadline,
                 cancel_reason: None,
+                root_exited: false,
+                teardown: TeardownState::None,
             },
         );
         let qos = if is_exclusive {
@@ -978,45 +1048,37 @@ impl Scheduler {
         effects
     }
 
-    /// Record the child PGID (and optional start-time identity) for a running job. If the job was
-    /// already cancelled between grant and spawn/registration, returns a kill target so the daemon
-    /// stops the orphan.
+    /// Record the child PGID, start time, and session ID for a running job (ignoring duplicate
+    /// registrations). Already-cancelled jobs that haven't been handed to a client teardown start
+    /// daemon teardown immediately.
     pub fn register_child_pgid(
         &mut self,
         job_id: JobId,
         pid: u32,
         pid_start_time: Option<u64>,
+        child_sid: Option<u32>,
     ) -> SideEffects {
-        if let Some(job) = self.running.get_mut(&job_id) {
+        let mut effects = SideEffects::default();
+        let start_teardown = {
+            let Some(job) = self.running.get_mut(&job_id) else {
+                return effects;
+            };
+            if job.child_pgid.is_some() || job.root_exited {
+                return effects;
+            }
             job.child_pgid = Some(pid);
+            job.child_sid = child_sid;
             job.summary.pid = Some(pid);
             job.summary.pid_start_time = pid_start_time;
-            let mut effects = SideEffects::default();
             if job.summary.origin == JobOrigin::Managed {
                 effects.persist_summaries.push(job.summary.clone());
             }
-            if job.cancel_reason.is_some() {
-                effects.kill_targets.push(KillTarget {
-                    pgid: pid,
-                    wake_pid: job.client_pid,
-                });
-            }
-            return effects;
+            job.cancel_reason.is_some() && job.teardown == TeardownState::None
+        };
+        if start_teardown && let Some(target) = self.start_daemon_teardown(job_id) {
+            effects.kill_targets.push(target);
         }
-        // Job was already cancelled/removed before its late PID arrived -> kill the orphan.
-        if self
-            .recent
-            .iter()
-            .any(|h| h.id == job_id && h.state == JobState::Cancelled)
-        {
-            let mut effects = SideEffects::default();
-            effects.kill_targets.push(KillTarget {
-                pgid: pid,
-                wake_pid: None,
-            });
-            return effects;
-        }
-        SideEffects::default()
+        effects
     }
 
     pub fn finish(
@@ -1115,36 +1177,61 @@ impl Scheduler {
         }
 
         if let Some(running) = self.running.get_mut(&job_id) {
+            // Root already exited normally and is being reaped by the worker.
+            if running.root_exited && running.teardown != TeardownState::DaemonInProgress {
+                return CancelOutcome {
+                    found: false,
+                    message: format!("job #{job_id} already finished"),
+                    effects: SideEffects::default(),
+                };
+            }
+            let first_cancel = running.cancel_reason.is_none();
             running
                 .cancel_reason
                 .get_or_insert_with(|| reason.to_string());
             let mut effects = SideEffects::default();
-            if running.summary.origin == JobOrigin::Lease {
-                // Always notify lease clients over their lease socket too so a sandboxed
-                // daemon whose `kill(-pgid)` hits EPERM still triggers client-side teardown.
-                effects.cancel_lease_ids.push((job_id, reason.to_string()));
-            }
-            if let Some(pgid) = running.child_pgid {
-                effects.kill_targets.push(KillTarget {
-                    pgid,
-                    wake_pid: running.client_pid,
-                });
-                return CancelOutcome {
-                    found: true,
-                    message: format!("sending SIGTERM to running job #{job_id} (pgid {pgid})"),
-                    effects,
-                };
-            }
-            // No PGID to signal: the job was just granted, or its client is in another PID
-            // namespace. A lease client stops its own child when told; the slot stays reserved
-            // until the worker or lease confirms exit.
-            if running.summary.origin == JobOrigin::Lease {
-                if let Some(cpid) = running.client_pid {
-                    effects.wake_pids.push(cpid);
+            let origin = running.summary.origin;
+            let child_pgid = running.child_pgid;
+            let wake_pid = running.client_pid.zip(running.client_start_time);
+            // When a verified child PGID is registered (managed or same-PID-ns foreground lease),
+            // the daemon owns teardown as the single killer and wakes any stopped lease client.
+            if let Some(pgid) = child_pgid {
+                if let Some(target) = self.start_daemon_teardown(job_id) {
+                    effects.kill_targets.push(target);
+                    return CancelOutcome {
+                        found: true,
+                        message: format!("sending SIGTERM to running job #{job_id} (pgid {pgid})"),
+                        effects,
+                    };
+                }
+                if origin == JobOrigin::Lease
+                    && let Some((cpid, cstart)) = wake_pid
+                {
+                    effects.wake_pids.push((cpid, cstart));
                 }
                 return CancelOutcome {
                     found: true,
-                    message: format!("cancelling foreground job #{job_id}"),
+                    message: format!("job #{job_id} is already cancelling (pgid {pgid})"),
+                    effects,
+                };
+            }
+            // No verified child PGID (cross-PID-ns lease or cancel before RegisterPid): notify
+            // the client once over its lease socket so it tears down locally.
+            if origin == JobOrigin::Lease {
+                if running.teardown == TeardownState::None {
+                    running.teardown = TeardownState::ClientOwned;
+                    effects.cancel_lease_ids.push((job_id, reason.to_string()));
+                }
+                if let Some((cpid, cstart)) = wake_pid {
+                    effects.wake_pids.push((cpid, cstart));
+                }
+                return CancelOutcome {
+                    found: true,
+                    message: if first_cancel {
+                        format!("cancelling foreground job #{job_id}")
+                    } else {
+                        format!("job #{job_id} is already cancelling")
+                    },
                     effects,
                 };
             }
@@ -1547,6 +1634,7 @@ mod tests {
             cwd: "/tmp".into(),
             cmd: label.into(),
             pid: Some(100),
+            client_start_time: None,
             mem_mb: 0,
             locks: Vec::new(),
             after: Vec::new(),
@@ -2544,5 +2632,94 @@ mod tests {
         assert_eq!(s.snapshot(1).max_cpus, 18);
         assert_eq!(s.snapshot(1).max_mem_mb, Some(65536));
         assert!(s.is_idle_for_shutdown(0, 0, true));
+    }
+
+    #[test]
+    fn duplicate_pid_registration_and_idempotent_cancel() {
+        let mut s = mac_scheduler(4);
+
+        let mut m = make_spec(Mode::Shared { cpus: Some(2) }, "managed");
+        m.origin = JobOrigin::Managed;
+        let mr = s.enqueue(m, None).unwrap();
+        let eff_reg = s.register_child_pgid(mr.job_id, 500, Some(1000), None);
+        assert!(eff_reg.kill_targets.is_empty());
+        // Duplicate registration must be ignored.
+        let _ = s.register_child_pgid(mr.job_id, 999, Some(2000), None);
+        assert_eq!(s.find_job(mr.job_id).unwrap().pid, Some(500));
+
+        // First cancel emits one pinned KillTarget; second cancel is idempotent.
+        let c1 = s.cancel(mr.job_id, "cancelled by user");
+        assert!(c1.found);
+        assert_eq!(c1.effects.kill_targets.len(), 1);
+        assert!(c1.effects.kill_targets[0].target.pinned);
+        assert!(s.is_teardown_in_progress(mr.job_id));
+        assert!(s.has_active_teardowns());
+        let c2 = s.cancel(mr.job_id, "second cancel");
+        assert!(c2.found);
+        assert!(c2.effects.kill_targets.is_empty());
+
+        s.report_managed_root_exited(mr.job_id);
+        s.report_teardown_done(mr.job_id);
+        assert!(!s.is_teardown_in_progress(mr.job_id));
+        assert!(!s.has_active_teardowns());
+        let _ = s.finish(mr.job_id, Some(143), None);
+
+        // Verified foreground lease cancel is daemon-owned (no duplicate live cancel_lease_ids);
+        // disconnect while teardown is already in progress must not spawn a second teardown.
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let lr = enq(&mut s, make_spec(Mode::Shared { cpus: Some(1) }, "fg"), tx);
+        let _ = s.register_child_pgid(lr.job_id, 600, Some(3000), Some(50));
+        let lc1 = s.cancel(lr.job_id, "cancelled by user");
+        assert!(lc1.effects.cancel_lease_ids.is_empty());
+        assert_eq!(lc1.effects.kill_targets.len(), 1);
+        assert!(!lc1.effects.kill_targets[0].target.pinned);
+        assert_eq!(lc1.effects.kill_targets[0].target.root_sid, Some(50));
+        assert!(s.has_active_teardowns());
+        let lc2 = s.cancel(lr.job_id, "second cancel");
+        assert!(lc2.effects.cancel_lease_ids.is_empty());
+        assert!(lc2.effects.kill_targets.is_empty());
+        assert!(
+            s.begin_disconnect_teardown(lr.job_id, "client disconnected")
+                .is_none()
+        );
+        s.report_teardown_done(lr.job_id);
+        assert!(!s.has_active_teardowns());
+        let _ = s.finish(lr.job_id, Some(143), None);
+
+        // Unregistered foreground lease (e.g. cross-PID-ns) notifies the client once; a late
+        // RegisterPid plus second cancel must not start a duplicate daemon teardown, while
+        // client disconnect can still reclaim ownership.
+        let (tx_ns, _rx_ns) = mpsc::sync_channel(1);
+        let lr_ns = enq(
+            &mut s,
+            make_spec(Mode::Shared { cpus: Some(1) }, "fg-ns"),
+            tx_ns,
+        );
+        let lc_ns = s.cancel(lr_ns.job_id, "cancelled by user");
+        assert_eq!(lc_ns.effects.cancel_lease_ids.len(), 1);
+        assert!(lc_ns.effects.kill_targets.is_empty());
+        let late_reg = s.register_child_pgid(lr_ns.job_id, 650, Some(3500), Some(50));
+        assert!(late_reg.kill_targets.is_empty());
+        let lc_ns2 = s.cancel(lr_ns.job_id, "second cancel");
+        assert!(lc_ns2.effects.cancel_lease_ids.is_empty());
+        assert!(lc_ns2.effects.kill_targets.is_empty());
+        assert!(
+            s.begin_disconnect_teardown(lr_ns.job_id, "client disconnected")
+                .is_some()
+        );
+        s.report_teardown_done(lr_ns.job_id);
+        let _ = s.finish(lr_ns.job_id, Some(143), None);
+
+        // Normal managed exit before cancel rejects late cancel and is not counted as cancelled on shutdown.
+        let mut m2 = make_spec(Mode::Shared { cpus: Some(1) }, "managed2");
+        m2.origin = JobOrigin::Managed;
+        let mr2 = s.enqueue(m2, None).unwrap();
+        let _ = s.register_child_pgid(mr2.job_id, 700, Some(4000), None);
+        s.report_managed_root_exited(mr2.job_id);
+        let late = s.cancel(mr2.job_id, "too late");
+        assert!(!late.found);
+        assert!(late.effects.kill_targets.is_empty());
+        assert_eq!(s.begin_shutdown().cancelled_submitted, 0);
+        assert!(!s.has_active_teardowns());
     }
 }

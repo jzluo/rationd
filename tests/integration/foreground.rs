@@ -878,3 +878,435 @@ fn cancel_notifies_running_lease_without_registered_pgid_and_still_replies_to_re
     let snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
     assert!(snap["running"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn foreground_cancel_and_sigterm_stop_escaped_pgrp_children_before_releasing_lock() {
+    let env = TestEnv::new("fg-escaped");
+
+    // Bystander in the caller's process group must remain untouched across all teardown modes.
+    let mut bystander = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for mode in [
+        "cancel",
+        "sigterm",
+        "double_sigterm",
+        "cancel_then_sigterm",
+        "cancel_then_sigkill",
+    ] {
+        let pids_file = env.dir.join(format!("fg-{mode}.pids"));
+        let py_script = escaped_pgrp_python_script(&pids_file, true);
+
+        let fg = env
+            .cmd()
+            .args([
+                "-q", "-c", "1", "--lock", "gpu0", "--", "python3", "-c", &py_script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        wait_for_file(
+            &pids_file,
+            &format!("mode={mode}: escaped child never started"),
+        );
+        thread::sleep(Duration::from_millis(80));
+
+        let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        let running_id = st["running"][0]["id"].as_u64().unwrap();
+
+        // Job 2 waits on the same `--lock gpu0` and checks both escaped PIDs are dead.
+        let id2 = job_id(&env.run(&[
+            "submit",
+            "-c",
+            "1",
+            "--lock",
+            "gpu0",
+            "--json",
+            "--shell",
+            &all_dead_shell_probe(&pids_file),
+        ]));
+
+        match mode {
+            "cancel" => {
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+            }
+            "sigterm" => {
+                unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            "double_sigterm" => {
+                // First SIGTERM kills the root shell and puts `ration` into its post-exit cleanup
+                // wait; a second SIGTERM during that wait must not kill `ration` on SIG_DFL.
+                unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGTERM) };
+                thread::sleep(Duration::from_millis(350));
+                unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            "cancel_then_sigterm" => {
+                // Cancel kills the root while the daemon waits out the SIGTERM-ignoring
+                // grandchild; a SIGTERM during that grace window must not release the lock early.
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+                thread::sleep(Duration::from_millis(350));
+                unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            "cancel_then_sigkill" => {
+                // Even if the foreground `ration` client is SIGKILLed mid-grace, daemon-owned
+                // teardown keeps holding the lock until the escaped grandchild is dead.
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+                thread::sleep(Duration::from_millis(350));
+                unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGKILL) };
+            }
+            _ => unreachable!(),
+        }
+
+        let fg_out = fg.wait_with_output().unwrap();
+        assert!(
+            !fg_out.status.success(),
+            "mode={mode}: fg should not exit 0"
+        );
+
+        let w2 = env.run(&["wait", &id2.to_string(), "--json", "--timeout", "10"]);
+        assert!(
+            w2.status.success(),
+            "mode={mode}: job2 failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&w2.stdout),
+            String::from_utf8_lossy(&w2.stderr)
+        );
+        let j2: Value = serde_json::from_slice(&w2.stdout).unwrap();
+        assert_eq!(j2["job"]["state"], "completed", "mode={mode}: job2={j2}");
+        assert_eq!(
+            j2["stdout_tail"].as_str().unwrap().trim(),
+            "ALL_DEAD",
+            "mode={mode}: lock was released while escaped foreground descendants were still alive"
+        );
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "mode={mode}: unrelated sibling in caller process group was killed"
+        );
+    }
+
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+#[test]
+fn foreground_cancel_delivers_sigterm_once_to_trap_handler() {
+    let env = TestEnv::new("fg-term-once");
+    let ready_file = env.dir.join("ready");
+    let count_file = env.dir.join("term_count");
+    let ready_str = ready_file.display().to_string();
+    let count_str = count_file.display().to_string();
+
+    let py_script = format!(
+        r#"
+import signal, time
+count = 0
+done = False
+def on_term(_sig, _frame):
+    global count, done
+    count += 1
+    with open({count_str:?}, "w") as f:
+        f.write(str(count))
+    done = True
+signal.signal(signal.SIGTERM, on_term)
+with open({ready_str:?}, "w") as f:
+    f.write("READY")
+while not done:
+    time.sleep(0.02)
+# Stay alive briefly so any duplicate SIGTERM from a second actor would be observed.
+time.sleep(0.4)
+with open({count_str:?}, "w") as f:
+    f.write(str(count))
+"#
+    );
+
+    let fg = env
+        .cmd()
+        .args(["-q", "-c", "1", "--", "python3", "-c", &py_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    wait_for_file(&ready_file, "job never became ready");
+    thread::sleep(Duration::from_millis(80));
+
+    let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+    let running_id = st["running"][0]["id"].as_u64().unwrap();
+    let id_str = running_id.to_string();
+    // Issue two concurrent cancels to ensure neither triggers a duplicate SIGTERM.
+    let mut c1 = env.cmd();
+    c1.args(["cancel", &id_str]);
+    let mut c2 = env.cmd();
+    c2.args(["cancel", &id_str]);
+    let t1 = thread::spawn(move || c1.output().unwrap());
+    let t2 = thread::spawn(move || c2.output().unwrap());
+    assert!(t1.join().unwrap().status.success());
+    assert!(t2.join().unwrap().status.success());
+
+    let _ = fg.wait_with_output().unwrap();
+    let count = std::fs::read_to_string(&count_file).unwrap();
+    assert_eq!(
+        count.trim(),
+        "1",
+        "foreground cancel should deliver SIGTERM once, got {count}"
+    );
+}
+
+#[test]
+fn ctrl_z_bg_or_mid_cancel_still_terminates_sigterm_ignoring_tty_child() {
+    let env = TestEnv::new("pty-cz-cancel-ign");
+    for mode in ["ctrl_z_then_cancel", "bg_then_cancel", "cancel_then_ctrl_z"] {
+        let (mut child, mut pty) = Pty::spawn(env.cmd_for("/bin/sh").arg("-i"));
+        pty.send(&format!(
+            "'{}' -c 4 -- /bin/sh -c 'trap \"\" TERM; echo RE\"\"ADY; read w'\n",
+            env.bin.display()
+        ));
+        pty.expect("READY\r");
+
+        let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        let running_id = st["running"][0]["id"].as_u64().unwrap();
+
+        match mode {
+            "ctrl_z_then_cancel" => {
+                pty.send("\x1a");
+                pty.expect("Stopped");
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+            }
+            "bg_then_cancel" => {
+                pty.send("\x1a");
+                pty.expect("Stopped");
+                pty.send("bg\n");
+                thread::sleep(Duration::from_millis(150));
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+            }
+            "cancel_then_ctrl_z" => {
+                assert!(
+                    env.run(&["cancel", &running_id.to_string()])
+                        .status
+                        .success()
+                );
+                thread::sleep(Duration::from_millis(200));
+                // Pressing Ctrl-Z during the 3s grace period must not wedge daemon teardown.
+                pty.send("\x1a");
+            }
+            _ => unreachable!(),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(7);
+        loop {
+            let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+            if st["running"].as_array().is_some_and(|a| a.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mode={mode}: SIGTERM-ignoring TTY child never terminated: {st}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        drop(pty);
+        child.wait().unwrap();
+    }
+}
+
+#[test]
+fn sigterm_then_sigkill_of_foreground_client_keeps_lock_until_pgrp_exits() {
+    let env = TestEnv::new("fg-term-kill");
+    let pid_file = env.dir.join("gc.pid");
+    let p_str = pid_file.display();
+    // Root dies on SIGTERM while a same-PGID grandchild ignores SIGTERM.
+    let script = format!(
+        "sh -c 'trap \"\" TERM; echo $$ > \"{p_str}.tmp\" && mv \"{p_str}.tmp\" \"{p_str}\"; exec sleep 30' & wait"
+    );
+    let fg = env
+        .cmd()
+        .args(["-q", "-c", "1", "--lock", "gpu0", "--shell", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&pid_file, "same-pgrp grandchild never started");
+    thread::sleep(Duration::from_millis(80));
+
+    let id2 = job_id(&env.run(&[
+        "submit",
+        "-c",
+        "1",
+        "--lock",
+        "gpu0",
+        "--json",
+        "--shell",
+        &all_dead_shell_probe(&pid_file),
+    ]));
+
+    // SIGTERM kills the root shell; SIGKILLing `ration` mid-grace forces daemon disconnect teardown
+    // after the root has already exited.
+    unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGTERM) };
+    thread::sleep(Duration::from_millis(350));
+    unsafe { libc::kill(fg.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = fg.wait_with_output().unwrap();
+
+    let w2 = env.run(&["wait", &id2.to_string(), "--json", "--timeout", "10"]);
+    assert!(w2.status.success());
+    let j2: Value = serde_json::from_slice(&w2.stdout).unwrap();
+    assert_eq!(
+        j2["stdout_tail"].as_str().unwrap().trim(),
+        "ALL_DEAD",
+        "daemon released lock while same-PGID grandchild was still alive"
+    );
+}
+
+#[test]
+fn pty_ctrl_c_allows_graceful_sigint_cleanup_before_releasing_lock() {
+    let env = TestEnv::new("pty-int-grace");
+    let marker_file = env.dir.join("cleanup.done");
+    let m_str = marker_file.display().to_string();
+    // Child exits on SIGINT immediately; same-PGID worker traps SIGINT, sleeps 0.5s, and writes
+    // the marker (exiting immediately on SIGTERM, so a premature SIGTERM would fail this check).
+    let py_script = format!(
+        r#"
+import os, signal, subprocess, time
+worker_code = """
+import os, signal, time
+def on_int(_s, _f):
+    time.sleep(0.5)
+    with open({m_str:?}, "w") as f:
+        f.write("CLEANUP_OK")
+    os._exit(0)
+signal.signal(signal.SIGINT, on_int)
+print("READY", flush=True)
+while True:
+    time.sleep(1)
+"""
+p = subprocess.Popen(["python3", "-c", worker_code])
+time.sleep(30)
+"#
+    );
+    let script_path = env.dir.join("int_grace.py");
+    std::fs::write(&script_path, py_script).unwrap();
+
+    let (mut child, mut pty) = Pty::spawn(env.cmd_for("/bin/sh").arg("-i"));
+    pty.send(&format!(
+        "'{}' -c 1 --lock gpu0 -- python3 '{}'; echo FG\"\"_DONE\n",
+        env.bin.display(),
+        script_path.display()
+    ));
+    pty.expect("READY\r");
+    thread::sleep(Duration::from_millis(80));
+
+    pty.send("\x03");
+    pty.expect("FG_DONE\r");
+
+    assert_eq!(
+        std::fs::read_to_string(&marker_file).ok().as_deref(),
+        Some("CLEANUP_OK"),
+        "Ctrl-C cut off same-PGID worker's graceful SIGINT cleanup"
+    );
+
+    drop(pty);
+    child.wait().unwrap();
+}
+
+#[test]
+fn ctrl_z_after_trapped_sigint_or_sigterm_suspends_instead_of_killing_job() {
+    let env = TestEnv::new("pty-sig-tstp");
+    for (sig_name, sig_num) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+        let ration_pid_file = env.dir.join(format!("ration-{sig_name}.pid"));
+        let done_file = env.dir.join(format!("ration-{sig_name}.done"));
+        let p_str = ration_pid_file.display().to_string();
+        let d_str = done_file.display().to_string();
+        let caught = format!("CAUGHT_{sig_name}");
+        // Use a single Python process (no `vfork` loop, which on Ubuntu's `dash` can deadlock
+        // in `kernel_clone` if `SIGTSTP` stops the `vfork` child before `execve`).
+        let script = format!(
+            r#"
+import os, signal, time
+def on_sig(_s, _f):
+    print({caught:?}, flush=True)
+signal.signal(signal.SIG{sig_name}, on_sig)
+tmp = {p_str:?} + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(os.getppid()))
+os.replace(tmp, {p_str:?})
+print("READY", flush=True)
+while not os.path.exists({d_str:?}):
+    time.sleep(0.05)
+print("DONE", flush=True)
+"#
+        );
+        let script_path = env.dir.join(format!("sig_tstp_{sig_name}.py"));
+        std::fs::write(&script_path, script).unwrap();
+
+        let (mut child, mut pty) = Pty::spawn(env.cmd_for("/bin/sh").arg("-i"));
+        pty.send(&format!(
+            "'{}' -c 1 -- python3 '{}'\n",
+            env.bin.display(),
+            script_path.display()
+        ));
+        pty.expect("READY\r");
+        wait_for_file(&ration_pid_file, "ration pid file never written");
+        let ration_pid: libc::pid_t = std::fs::read_to_string(&ration_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Forward signal to ration; child catches and survives it.
+        unsafe { libc::kill(ration_pid, sig_num) };
+        pty.expect(&format!("CAUGHT_{sig_name}\r"));
+
+        // Ctrl-Z must suspend the job normally, and `fg` must resume it to completion.
+        pty.send("\x1a");
+        pty.expect("Stopped");
+
+        std::fs::write(&done_file, "ok").unwrap();
+        pty.send("fg\n");
+        pty.expect("DONE\r");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+            if st["running"].as_array().is_some_and(|a| a.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sig={sig_name}: resumed job never released its slot: {st}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        drop(pty);
+        child.wait().unwrap();
+    }
+}

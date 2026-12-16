@@ -923,6 +923,28 @@ fn daemon_recovery_leaves_unverified_or_reused_pid_alone() {
     let mut bystander = bystander_cmd.spawn().unwrap();
     let bystander_pid = bystander.id();
 
+    // Also spawn an unrelated leaderless session (intermediate session leader exits, leaving a
+    // long-lived sleep with `sid == dead_sid`) to ensure startup recovery never kills by numeric SID.
+    let leaderless_out = Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import os, subprocess
+os.setsid()
+sid = os.getpid()
+p = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(sid, p.pid, flush=True)
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(leaderless_out.status.success());
+    let leaderless_parts: Vec<u32> = String::from_utf8_lossy(&leaderless_out.stdout)
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let (leaderless_sid, leaderless_member_pid) = (leaderless_parts[0], leaderless_parts[1]);
+
     let logs_dir = env.dir.join("logs");
     // Job 10: old summary format without `pid_start_time`.
     let old_summary = serde_json::json!({
@@ -955,8 +977,25 @@ fn daemon_recovery_leaves_unverified_or_reused_pid_alone() {
         "submitted_at": 1,
         "started_at": 1
     });
+    // Job 12: dead root PID matching an unrelated leaderless session's numeric SID.
+    let leaderless_summary = serde_json::json!({
+        "id": 12,
+        "mode": { "kind": "shared" },
+        "effective_cpus": 0,
+        "priority": 0,
+        "origin": "managed",
+        "state": "running",
+        "label": "leaderless",
+        "cwd": "/tmp",
+        "cmd": "sleep 30",
+        "pid": leaderless_sid,
+        "pid_start_time": 1,
+        "submitted_at": 1,
+        "started_at": 1
+    });
     std::fs::write(logs_dir.join("job-10.json"), old_summary.to_string()).unwrap();
     std::fs::write(logs_dir.join("job-11.json"), reused_summary.to_string()).unwrap();
+    std::fs::write(logs_dir.join("job-12.json"), leaderless_summary.to_string()).unwrap();
 
     assert!(env.run(&["-q", "--", "true"]).status.success());
     assert_eq!(
@@ -964,8 +1003,12 @@ fn daemon_recovery_leaves_unverified_or_reused_pid_alone() {
         0,
         "daemon signalled a process whose identity could not be verified"
     );
+    assert!(
+        is_pid_live(leaderless_member_pid as libc::pid_t),
+        "daemon killed an unrelated leaderless session during crash recovery"
+    );
 
-    for id in [10, 11] {
+    for id in [10, 11, 12] {
         let w = env.run(&["wait", &id.to_string(), "--json", "--timeout", "5"]);
         assert_eq!(w.status.code(), Some(1));
         let wj: Value = serde_json::from_slice(&w.stdout).unwrap();
@@ -1001,6 +1044,7 @@ fn daemon_recovery_leaves_unverified_or_reused_pid_alone() {
 
     let _ = bystander.kill();
     let _ = bystander.wait();
+    unsafe { libc::kill(leaderless_member_pid as libc::pid_t, libc::SIGKILL) };
 }
 
 #[test]
@@ -1391,7 +1435,7 @@ s.close()
     thread::sleep(Duration::from_millis(250));
     assert!(
         bystander.try_wait().unwrap().is_none(),
-        "daemon killed unrelated bystander process registered via spoofed RegisterPid!"
+        "daemon killed unrelated bystander process registered via spoofed RegisterPid"
     );
     let _ = bystander.kill();
     let _ = bystander.wait();
@@ -1422,4 +1466,201 @@ s.close()
         !bad_start.status.success(),
         "invalid RATION_ALLOW_SUBMIT must refuse daemon start"
     );
+}
+
+#[test]
+fn daemon_sigkill_recovery_stops_escaped_pgrp_children() {
+    let env = TestEnv::new("sigk-esc");
+    let pids_file = env.dir.join("escaped.pids");
+    let py_script = escaped_pgrp_python_script(&pids_file, false);
+
+    assert!(env.run(&["-q", "--", "true"]).status.success());
+    let daemon_pid = serde_json::from_slice::<Value>(&env.run(&["status", "--json"]).stdout)
+        .unwrap()["daemon_pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert!(daemon_pid > 0);
+
+    let running_id = job_id(&env.run(&[
+        "submit",
+        "--exclusive",
+        "--lock",
+        "db",
+        "--json",
+        "--",
+        "python3",
+        "-c",
+        &py_script,
+    ]));
+    let summary_path = env.dir.join("logs").join(format!("job-{running_id}.json"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pids_file.exists()
+        || !std::fs::read_to_string(&summary_path).is_ok_and(|s| s.contains("\"pid_start_time\""))
+    {
+        assert!(Instant::now() < deadline, "running job never initialized");
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    unsafe { libc::kill(daemon_pid, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(daemon_pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "daemon did not die on SIGKILL");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let probe = env.run(&[
+        "-q",
+        "--exclusive",
+        "--lock",
+        "db",
+        "--shell",
+        &all_dead_shell_probe(&pids_file),
+    ]);
+    assert!(
+        probe.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "ALL_DEAD");
+}
+
+#[test]
+fn malformed_lease_message_tears_down_child_before_releasing_slot() {
+    let env = TestEnv::new("lease-malformed");
+    assert!(env.run(&["-q", "--", "true"]).status.success());
+
+    let child_pid_file = env.dir.join("child.pid");
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import json, os, socket, subprocess, sys, time
+sock_path, pid_file = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall((json.dumps({
+    "op": "acquire",
+    "mode": {"kind": "shared", "cpus": 4},
+    "label": "bad-proto",
+    "cwd": "/tmp",
+    "cmd": "sleep 30",
+    "client_pid": os.getpid(),
+}) + "\n").encode())
+resp = json.loads(s.makefile("r").readline())
+assert resp["type"] == "granted", resp
+child = subprocess.Popen(["/bin/sleep", "30"], preexec_fn=lambda: os.setpgid(0, 0))
+with open(pid_file, "w") as f:
+    f.write(str(child.pid))
+s.sendall((json.dumps({"op": "register_pid", "child_pid": child.pid}) + "\n").encode())
+time.sleep(0.1)
+# Send an unexpected/malformed JSON line; daemon must kill the child before releasing the slot.
+s.sendall(b'{"op":"not_a_valid_op"}\n')
+# Wait for child to be killed and reaped (or timeout).
+deadline = time.time() + 5
+while time.time() < deadline:
+    if child.poll() is not None:
+        break
+    time.sleep(0.02)
+rc = child.poll()
+s.close()
+if rc is None:
+    child.kill()
+    child.wait()
+    sys.exit(1)
+"#,
+            env.sock.to_str().unwrap(),
+            child_pid_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py.status.success(),
+        "daemon failed to kill child on malformed lease message; stderr={}",
+        String::from_utf8_lossy(&py.stderr)
+    );
+}
+
+#[test]
+fn forced_stop_clamps_active_cancel_and_kills_escaped_child() {
+    for is_foreground in [false, true] {
+        let env = TestEnv::new(if is_foreground {
+            "fstop-fg"
+        } else {
+            "fstop-mg"
+        });
+        let pids_file = env.dir.join("escaped.pids");
+        let py_script = escaped_pgrp_python_script(&pids_file, false);
+
+        let (id, fg_child) = if is_foreground {
+            let child = env
+                .cmd()
+                .args(["-q", "-c", "1", "--", "python3", "-c", &py_script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_file(&pids_file, "escaped child never started");
+            thread::sleep(Duration::from_millis(80));
+            let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+            let running_id = st["running"][0]["id"].as_u64().unwrap();
+            (running_id, Some(child))
+        } else {
+            let id = job_id(&env.run(&[
+                "submit", "-c", "1", "--json", "--", "python3", "-c", &py_script,
+            ]));
+            wait_for_file(&pids_file, "escaped child never started");
+            thread::sleep(Duration::from_millis(80));
+            (id, None)
+        };
+
+        let escaped_pid: libc::pid_t = std::fs::read_to_string(&pids_file)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Start a normal 3s cancel, then force-stop the daemon. The daemon owns teardown for both
+        // managed and registered foreground jobs, so `daemon stop --force` clamps the grace window
+        // and waits for active teardowns to finish killing the escaped child before exiting.
+        assert!(env.run(&["cancel", &id.to_string()]).status.success());
+        thread::sleep(Duration::from_millis(100));
+
+        let t0 = Instant::now();
+        let stop = env.run(&["daemon", "stop", "--force"]);
+        assert!(
+            stop.status.success(),
+            "is_foreground={is_foreground}: stderr={}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "is_foreground={is_foreground}: daemon stop --force took too long: {:?}",
+            t0.elapsed()
+        );
+
+        if let Some(child) = fg_child {
+            let fg_out = child.wait_with_output().unwrap();
+            assert!(
+                !fg_out.status.success(),
+                "foreground job should exit non-zero after cancel"
+            );
+            assert!(
+                !is_pid_live(escaped_pid),
+                "escaped foreground child (pid {escaped_pid}) survived daemon stop mid-cancel"
+            );
+        } else {
+            assert!(
+                !is_pid_live(escaped_pid),
+                "escaped managed child (pid {escaped_pid}) survived daemon stop --force"
+            );
+            let w = env.run(&["wait", &id.to_string(), "--json", "--timeout", "5"]);
+            assert_eq!(w.status.code(), Some(130));
+            let wj: Value = serde_json::from_slice(&w.stdout).unwrap();
+            assert_eq!(wj["job"]["state"], "cancelled");
+        }
+    }
 }
