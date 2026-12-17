@@ -9,7 +9,7 @@ repository = "https://github.com/jzluo/rationd"
 readme = "README.md"
 keywords = ["scheduler", "queue", "ssh", "job-queue", "cpu"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/"]
+exclude = [".github/", "dist-workspace.toml"]
 
 [[bin]]
 name = "ration"
@@ -24,3 +24,8 @@ serde_json = "1"
 [profile.release]
 lto = "thin"
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

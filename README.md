@@ -7,12 +7,18 @@
 Requires macOS or Linux.
 
 ```bash
+# Prebuilt binary via shell installer (installs to ~/.local/bin)
+curl -fsSL https://github.com/jzluo/rationd/releases/latest/download/rationd-installer.sh | sh
+
+# Homebrew (macOS / Linux)
+brew install jzluo/tap/ration
+
+# Cargo (prebuilt via cargo-binstall, or build from source)
+cargo binstall rationd
 cargo install rationd
-# Or build from source:
-cargo install --path .
 ```
 
-For managing jobs on remote hosts, install `ration` on the remote hosts as well.
+Prebuilt binaries for macOS (`arm64`, `x86_64`) and static Linux (`x86_64`, `aarch64`) are also available on the [Releases](https://github.com/jzluo/rationd/releases) page. For managing jobs on remote hosts, install `ration` on the remote hosts as well.
 
 ## Usage
 

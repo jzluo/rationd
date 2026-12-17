@@ -219,7 +219,7 @@ fn linux_cpu_pool_pins_disjoint_slices_at_kernel_level() {
                     libc::CPU_ZERO(&mut set);
                     for &cpu in &mask_cpus {
                         let idx = cpu as usize;
-                        if idx < libc::CPU_SETSIZE as usize {
+                        if idx < std::mem::size_of::<libc::cpu_set_t>() * 8 {
                             libc::CPU_SET(idx, &mut set);
                         }
                     }
