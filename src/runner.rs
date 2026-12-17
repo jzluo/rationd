@@ -396,7 +396,7 @@ fn wrap_with_qos(
     #[cfg(target_os = "macos")]
     if matches!(qos, ResolvedQos::Background | ResolvedQos::Utility) {
         use std::os::unix::process::CommandExt;
-        let exe = std::env::current_exe().map(|p| std::fs::canonicalize(&p).unwrap_or(p))?;
+        let exe = std::env::current_exe().map(|p| sys::resolve_live_exe(&p))?;
         let mut c = Command::new(exe);
         // Set arg0 so re-exec through a cargo shim symlink is not misclassified as the shim.
         c.arg0("ration");

@@ -161,6 +161,186 @@ fn daemon_exits_when_binary_replaced_and_idle() {
 }
 
 #[test]
+fn homebrew_upgrade_runs_queued_jobs_and_restarts_when_idle() {
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new("brew-upgrade");
+    let exec_dir = ExecDir::new("brew-upgrade");
+    let v1_dir = exec_dir.0.join("Cellar/ration/0.1.0/bin");
+    let v2_dir = exec_dir.0.join("Cellar/ration/0.2.0/bin");
+    std::fs::create_dir_all(&v1_dir).unwrap();
+    std::fs::create_dir_all(&v2_dir).unwrap();
+    std::fs::create_dir_all(exec_dir.0.join("opt")).unwrap();
+    std::fs::create_dir_all(exec_dir.0.join("bin")).unwrap();
+
+    let v1_bin = v1_dir.join("ration");
+    let v2_bin = v2_dir.join("ration");
+    std::fs::hard_link(&env.bin, &v1_bin).unwrap();
+    // Copy via a child process so this test runner never holds a write fd to `v2_bin`
+    // (preventing ETXTBSY on Linux if another test thread forks concurrently), while
+    // still giving `v2_bin` a distinct inode from `v1_bin`.
+    assert!(
+        Command::new("cp")
+            .arg(&env.bin)
+            .arg(&v2_bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let opt_link = exec_dir.0.join("opt/ration");
+    let bin_link = exec_dir.0.join("bin/ration");
+    symlink("../Cellar/ration/0.1.0", &opt_link).unwrap();
+    symlink("../Cellar/ration/0.1.0/bin/ration", &bin_link).unwrap();
+
+    let run_brew = |args: &[&str]| {
+        env.cmd_for(&bin_link)
+            .env("RATION_IDLE_SECS", "0")
+            .env("RATION_MAX_CPUS", "1")
+            // Override `TestEnv::cmd_for`'s `none` so macOS exercises `_qos` self-re-exec.
+            .env("RATION_SHARED_QOS", "auto")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Start a blocking job so the daemon stays busy across the simulated `brew upgrade`.
+    let started_gate = env.dir.join("brew-job1.started");
+    let release_gate = env.dir.join("brew-job1.release");
+    let blocker = run_brew(&[
+        "submit",
+        "--id-only",
+        "--shell",
+        &format!(
+            "echo started > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done",
+            started_gate.display(),
+            release_gate.display()
+        ),
+    ]);
+    assert!(
+        blocker.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&blocker.stderr)
+    );
+    let blocker_id = String::from_utf8(blocker.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started_gate.exists() {
+        assert!(Instant::now() < deadline, "blocker job never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let st1 = run_brew(&["status", "--json"]);
+    assert!(st1.status.success());
+    let pid1 = serde_json::from_slice::<Value>(&st1.stdout).unwrap()["daemon_pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert!(pid1 > 0);
+
+    // Queue a job while the daemon is busy under version 0.1.0.
+    let queued = run_brew(&["submit", "--id-only", "--", "echo", "queued-ok"]);
+    assert!(
+        queued.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&queued.stderr)
+    );
+    let queued_id = String::from_utf8(queued.stdout).unwrap().trim().to_string();
+
+    // Simulate `brew upgrade ration` (repoint links to 0.2.0 and delete 0.1.0 Cellar dir).
+    std::fs::remove_file(&opt_link).unwrap();
+    symlink("../Cellar/ration/0.2.0", &opt_link).unwrap();
+    std::fs::remove_file(&bin_link).unwrap();
+    symlink("../Cellar/ration/0.2.0/bin/ration", &bin_link).unwrap();
+    std::fs::remove_dir_all(exec_dir.0.join("Cellar/ration/0.1.0")).unwrap();
+
+    // Submit another job after the old Cellar directory is gone.
+    let after = run_brew(&["submit", "--id-only", "--", "echo", "after-upgrade-ok"]);
+    assert!(
+        after.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    let after_id = String::from_utf8(after.stdout).unwrap().trim().to_string();
+
+    // Release the blocker and wait for `pid1` to finish all three jobs, detect the upgrade once
+    // idle, and remove `env.sock` before issuing further client calls (so `wait`/`logs` cannot
+    // race with `pid1` exiting and auto-start a replacement `RATION_IDLE_SECS=0` daemon first).
+    std::fs::write(&release_gate, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid1, 0) } == 0 || env.sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "old daemon did not finish queued jobs and exit after Homebrew upgrade"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Running `wait` starts a fresh 0.2.0 daemon and verifies all three persisted jobs succeeded.
+    let wait_out = run_brew(&["wait", &blocker_id, &queued_id, &after_id]);
+    assert!(
+        wait_out.status.success(),
+        "wait failed after brew upgrade: stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_out.stdout),
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+
+    let queued_logs = run_brew(&["logs", &queued_id]);
+    assert!(
+        queued_logs.status.success()
+            && String::from_utf8_lossy(&queued_logs.stdout).contains("queued-ok"),
+        "queued logs: stdout={} stderr={}",
+        String::from_utf8_lossy(&queued_logs.stdout),
+        String::from_utf8_lossy(&queued_logs.stderr)
+    );
+    let after_logs = run_brew(&["logs", &after_id]);
+    assert!(
+        after_logs.status.success()
+            && String::from_utf8_lossy(&after_logs.stdout).contains("after-upgrade-ok"),
+        "after logs: stdout={} stderr={}",
+        String::from_utf8_lossy(&after_logs.stdout),
+        String::from_utf8_lossy(&after_logs.stderr)
+    );
+
+    let st2 = run_brew(&["status", "--json"]);
+    assert!(st2.status.success());
+    let pid2 = serde_json::from_slice::<Value>(&st2.stdout).unwrap()["daemon_pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert!(pid2 > 0);
+    assert_ne!(pid1, pid2);
+
+    // Also verify retained-Cellar upgrades (`HOMEBREW_NO_INSTALL_CLEANUP=1`): repointing `opt`
+    // to 0.3.0 while leaving `Cellar/ration/0.2.0` on disk still triggers idle exit.
+    let v3_dir = exec_dir.0.join("Cellar/ration/0.3.0/bin");
+    std::fs::create_dir_all(&v3_dir).unwrap();
+    let v3_bin = v3_dir.join("ration");
+    assert!(
+        Command::new("cp")
+            .arg(&env.bin)
+            .arg(&v3_bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_file(&opt_link).unwrap();
+    symlink("../Cellar/ration/0.3.0", &opt_link).unwrap();
+    std::fs::remove_file(&bin_link).unwrap();
+    symlink("../Cellar/ration/0.3.0/bin/ration", &bin_link).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(pid2, 0) } == 0 || env.sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit after retained-Cellar Homebrew upgrade once idle"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn daemon_rejects_unknown_wire_fields_with_restart_hint() {
     let env = TestEnv::new("wire-compat");
     assert!(env.run(&["-q", "--", "true"]).status.success());

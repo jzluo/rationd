@@ -304,22 +304,32 @@ fn validate_shim_tool(tool: &str) -> Result<(), String> {
 }
 
 pub fn install_shim(tool: &str, dir: Option<&Path>) -> Result<String, String> {
+    let ration_exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("failed to resolve ration executable: {e}"))?;
+    install_shim_for_exe(tool, dir, &ration_exe)
+}
+
+fn install_shim_for_exe(
+    tool: &str,
+    dir: Option<&Path>,
+    ration_exe: &Path,
+) -> Result<String, String> {
     validate_shim_tool(tool)?;
     let dir = dir.map(PathBuf::from).unwrap_or_else(default_shim_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
 
-    let ration_exe = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|e| format!("failed to resolve ration executable: {e}"))?;
+    let shim_target = sys::stable_exe_path(ration_exe);
 
     let shim_path = dir.join(tool);
     if shim_path.symlink_metadata().is_ok() {
         let existing_canon = fs::canonicalize(&shim_path).ok();
-        if existing_canon.as_ref() == Some(&ration_exe) {
+        if existing_canon.as_deref() == Some(ration_exe) {
+            let shown = fs::read_link(&shim_path).unwrap_or_else(|_| ration_exe.to_path_buf());
             return Ok(format!(
                 "shim already installed: {} -> {}",
                 shim_path.display(),
-                ration_exe.display()
+                shown.display()
             ));
         }
         // Allow updating an outdated/dangling ration symlink cleanly.
@@ -333,18 +343,18 @@ pub fn install_shim(tool: &str, dir: Option<&Path>) -> Result<String, String> {
         }
     }
 
-    symlink(&ration_exe, &shim_path).map_err(|e| {
+    symlink(&shim_target, &shim_path).map_err(|e| {
         format!(
             "failed to create symlink {} -> {}: {e}",
             shim_path.display(),
-            ration_exe.display()
+            shim_target.display()
         )
     })?;
 
     let mut msg = format!(
         "installed shim: {} -> {}",
         shim_path.display(),
-        ration_exe.display()
+        shim_target.display()
     );
 
     if let Some(real) = find_real_cargo() {
@@ -555,5 +565,92 @@ mod tests {
                 subcmd: "bench".into()
             }
         );
+    }
+
+    #[test]
+    fn stable_shim_target_prefers_unversioned_homebrew_links() {
+        let root = std::env::temp_dir().join(format!("rationd-shim-brew-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let cellar_v1_bin = root.join("Cellar/ration/0.1.0/bin");
+        let cellar_v2_bin = root.join("Cellar/ration/0.2.0/bin");
+        fs::create_dir_all(&cellar_v1_bin).unwrap();
+        fs::create_dir_all(&cellar_v2_bin).unwrap();
+        fs::create_dir_all(root.join("opt")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        let v1_exe = cellar_v1_bin.join("ration");
+        let v2_exe = cellar_v2_bin.join("ration");
+        fs::write(&v1_exe, b"v1").unwrap();
+        fs::write(&v2_exe, b"v2").unwrap();
+        let v1_canon = fs::canonicalize(&v1_exe).unwrap();
+        let v2_canon = fs::canonicalize(&v2_exe).unwrap();
+        let prefix_canon = fs::canonicalize(&root).unwrap();
+
+        // Without Homebrew links, falls back to the canonicalized Cellar path.
+        assert_eq!(sys::stable_exe_path(&v1_canon), v1_canon);
+
+        // Falls back to `<prefix>/bin/ration` when `opt/` link is absent.
+        let bin_link = root.join("bin/ration");
+        symlink("../Cellar/ration/0.1.0/bin/ration", &bin_link).unwrap();
+        assert_eq!(
+            sys::stable_exe_path(&v1_canon),
+            prefix_canon.join("bin/ration")
+        );
+
+        // Prefers `<prefix>/opt/<formula>/bin/ration` when present and matching.
+        let opt_link = root.join("opt/ration");
+        symlink("../Cellar/ration/0.1.0", &opt_link).unwrap();
+        let target = sys::stable_exe_path(&v1_canon);
+        assert_eq!(target, prefix_canon.join("opt/ration/bin/ration"));
+
+        // Fresh `install_shim_for_exe` installs the unversioned `opt/<formula>/bin/ration` link
+        // and stays idempotent on repeat runs.
+        let shim_dir = root.join("shim");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let cargo_shim = shim_dir.join("cargo");
+        let installed = install_shim_for_exe("cargo", Some(&shim_dir), &v1_canon).unwrap();
+        assert!(installed.starts_with("installed shim:"));
+        assert_eq!(fs::read_link(&cargo_shim).unwrap(), target);
+        let repeat = install_shim_for_exe("cargo", Some(&shim_dir), &v1_canon).unwrap();
+        assert!(repeat.starts_with("shim already installed:"));
+        assert_eq!(fs::read_link(&cargo_shim).unwrap(), target);
+
+        // Simulating `brew upgrade` (repointing opt/ration to 0.2.0 and removing 0.1.0)
+        // keeps the installed cargo shim working.
+        fs::remove_file(&opt_link).unwrap();
+        symlink("../Cellar/ration/0.2.0", &opt_link).unwrap();
+        fs::remove_file(&bin_link).unwrap();
+        symlink("../Cellar/ration/0.2.0/bin/ration", &bin_link).unwrap();
+        fs::remove_dir_all(root.join("Cellar/ration/0.1.0")).unwrap();
+        assert_eq!(fs::canonicalize(&cargo_shim).unwrap(), v2_canon);
+
+        // Ignores live stale links pointing at a different executable.
+        let other_bin = root.join("Cellar/ration/0.3.0/bin");
+        fs::create_dir_all(&other_bin).unwrap();
+        let v3_exe = other_bin.join("ration");
+        fs::write(&v3_exe, b"v3").unwrap();
+        let v3_canon = fs::canonicalize(&v3_exe).unwrap();
+        assert_eq!(sys::stable_exe_path(&v3_canon), v3_canon);
+
+        // Existing custom aliases resolving to `ration_exe` are preserved even under Homebrew.
+        let custom_dir = root.join("custom");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let alias_bin = root.join("rq");
+        symlink(&v2_canon, &alias_bin).unwrap();
+        let custom_cargo = custom_dir.join("cargo");
+        symlink(&alias_bin, &custom_cargo).unwrap();
+        let kept = install_shim_for_exe("cargo", Some(&custom_dir), &v2_canon).unwrap();
+        assert!(kept.starts_with("shim already installed:"));
+        assert_eq!(fs::read_link(&custom_cargo).unwrap(), alias_bin);
+
+        // Existing non-ration files are still refused.
+        let conflict_dir = root.join("conflict");
+        fs::create_dir_all(&conflict_dir).unwrap();
+        fs::write(conflict_dir.join("cargo"), b"real cargo").unwrap();
+        let err = install_shim_for_exe("cargo", Some(&conflict_dir), &v2_canon).unwrap_err();
+        assert!(err.contains("refusing to overwrite"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

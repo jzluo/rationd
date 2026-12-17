@@ -285,10 +285,12 @@ fn spawn_daemon(cfg: &EffectiveConfig) -> Result<(Child, u64), String> {
         sys::ensure_private_dir(parent).map_err(|e| format!("create state dir failed: {e}"))?;
     }
 
-    // Resolve symlinks so invoking through a `cargo` shim always executes `ration`, never `cargo`.
-    let exe = std::env::current_exe()
+    // Resolve symlinks so invoking through a `cargo` shim always executes `ration`, never `cargo`,
+    // while keeping Homebrew's unversioned `opt` link so `brew upgrade` doesn't break running daemons.
+    let canon_exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| format!("failed to resolve ration binary path: {e}"))?;
+    let exe = sys::stable_exe_path(&canon_exe);
 
     let log_file = sys::create_private_file(&cfg.daemon_log_path, true)
         .map_err(|e| format!("failed to open {}: {e}", cfg.daemon_log_path.display()))?;
@@ -538,7 +540,7 @@ fn build_remote_posix_cmd(
         String::new()
     };
     format!(
-        "sh -c '{host_prefix}PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; case \"$1\" in \"~\") bin=\"$HOME\";; \"~/\"*) bin=\"$HOME/${{1#\"~/\"}}\";; *) bin=\"$1\";; esac; shift; {start_prefix}exec \"$bin\" \"$@\"' _ {}",
+        "/bin/sh -c '{host_prefix}PATH=\"$HOME/.local/bin:$HOME/.cargo/bin${{PATH:+:$PATH}}\"; case \"$1\" in \"~\") bin=\"$HOME\";; \"~/\"*) bin=\"$HOME/${{1#\"~/\"}}\";; */*) bin=\"$1\";; *) bin=\"$1\"; if ! command -v \"$bin\" >/dev/null 2>&1; then for d in /opt/homebrew/bin /usr/local/bin; do if [ -x \"$d/$bin\" ] && [ ! -d \"$d/$bin\" ]; then bin=\"$d/$bin\"; break; fi; done; fi;; esac; shift; {start_prefix}exec \"$bin\" \"$@\"' _ {}",
         parts.join(" ")
     )
 }
@@ -824,7 +826,7 @@ fn format_ssh_failure(
     let hint = if status.and_then(|s| s.code()) == Some(127)
         || (stderr.contains("not found") && stderr.contains("ration"))
     {
-        " (hint: install rationd on the remote host via `cargo install rationd`)"
+        " (hint: install `ration` on the remote host from https://github.com/jzluo/rationd#install, or set `ration_bin` in config)"
     } else {
         ""
     };
@@ -2268,5 +2270,79 @@ mod tests {
         assert_eq!(decoded.argv, payload.argv);
         assert_eq!(decoded.set_env, payload.set_env);
         assert_eq!(decoded.label, payload.label);
+    }
+
+    #[test]
+    fn remote_posix_cmd_keeps_homebrew_out_of_exported_path_and_handles_empty_path() {
+        let cmd_str = build_remote_posix_cmd(
+            "/bin/sh",
+            &["-c".to_string(), "printf '%s' \"$PATH\"".to_string()],
+            None,
+            false,
+        );
+
+        let out_nonempty = Command::new("/bin/sh")
+            .args(["-c", &cmd_str])
+            .env("HOME", "/tmp/home")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out_nonempty.status.success());
+        assert_eq!(
+            String::from_utf8(out_nonempty.stdout).unwrap(),
+            "/tmp/home/.local/bin:/tmp/home/.cargo/bin:/usr/bin:/bin"
+        );
+
+        let out_empty = Command::new("/bin/sh")
+            .args(["-c", &cmd_str])
+            .env("HOME", "/tmp/home")
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(out_empty.status.success());
+        let empty_path = String::from_utf8(out_empty.stdout).unwrap();
+        assert_eq!(empty_path, "/tmp/home/.local/bin:/tmp/home/.cargo/bin");
+        assert!(!empty_path.contains("::"));
+        assert!(!empty_path.ends_with(':'));
+
+        // Bare `ration` finds an executable in Homebrew fallback dirs without exporting them into PATH.
+        let fake_brew =
+            std::env::temp_dir().join(format!("rationd-brew-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_brew);
+        fs::create_dir_all(&fake_brew).unwrap();
+        let stub = fake_brew.join("ration");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nprintf 'ARG=%s\\nPATH=%s\\n' \"$1\" \"$PATH\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let bare_cmd = build_remote_posix_cmd("ration", &["_rpc".to_string()], None, false);
+        let rewritten = bare_cmd.replacen("/opt/homebrew/bin", &fake_brew.display().to_string(), 1);
+        assert_ne!(rewritten, bare_cmd);
+        let out_brew = Command::new("/bin/sh")
+            .args(["-c", &rewritten])
+            .env("HOME", "/tmp/home-no-ration")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&fake_brew);
+        assert!(
+            out_brew.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_brew.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out_brew.stdout).unwrap(),
+            "ARG=_rpc\nPATH=/tmp/home-no-ration/.local/bin:/tmp/home-no-ration/.cargo/bin:/usr/bin:/bin\n"
+        );
+    }
+
+    #[test]
+    fn remote_missing_binary_hint_points_to_install_docs_and_ration_bin() {
+        let msg = format_ssh_failure("devbox", "devbox", None, "sh: ration: not found");
+        assert!(msg.contains("https://github.com/jzluo/rationd#install"));
+        assert!(msg.contains("ration_bin"));
     }
 }

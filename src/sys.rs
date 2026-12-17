@@ -410,6 +410,60 @@ pub fn exe_id(path: &Path) -> io::Result<ExeId> {
     })
 }
 
+/// For Homebrew installs (`<prefix>/Cellar/<formula>/<ver>/bin/<exe>`), return the unversioned
+/// `<prefix>/opt/<formula>/bin/<exe>` (or `<prefix>/bin/<exe>`) link when it resolves to
+/// `canon_exe`, so upgrades that delete old Cellar directories do not leave stale paths behind.
+pub fn stable_exe_path(canon_exe: &Path) -> PathBuf {
+    for cand in homebrew_stable_candidates(canon_exe) {
+        if std::fs::canonicalize(&cand).ok().as_deref() == Some(canon_exe) {
+            return cand;
+        }
+    }
+    canon_exe.to_path_buf()
+}
+
+/// Resolve a live executable path from `current_exe()`, staying on unversioned Homebrew links
+/// when available and falling back to them if `exe` was a Cellar binary deleted mid-upgrade.
+#[cfg(target_os = "macos")]
+pub fn resolve_live_exe(exe: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(exe) {
+        return stable_exe_path(&canon);
+    }
+    for cand in homebrew_stable_candidates(exe) {
+        if is_executable(&cand) {
+            return cand;
+        }
+    }
+    exe.to_path_buf()
+}
+
+fn homebrew_stable_candidates(path: &Path) -> Vec<PathBuf> {
+    let Some((prefix, formula, exe_name)) = homebrew_cellar_parts(path) else {
+        return Vec::new();
+    };
+    vec![
+        prefix.join("opt").join(formula).join("bin").join(exe_name),
+        prefix.join("bin").join(exe_name),
+    ]
+}
+
+fn homebrew_cellar_parts(path: &Path) -> Option<(&Path, &std::ffi::OsStr, &std::ffi::OsStr)> {
+    let exe_name = path.file_name()?;
+    let bin_dir = path.parent()?;
+    if bin_dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
+        return None;
+    }
+    let version_dir = bin_dir.parent()?;
+    let formula_dir = version_dir.parent()?;
+    let formula = formula_dir.file_name()?;
+    let cellar_dir = formula_dir.parent()?;
+    if cellar_dir.file_name().and_then(|n| n.to_str()) != Some("Cellar") {
+        return None;
+    }
+    let prefix = cellar_dir.parent()?;
+    Some((prefix, formula, exe_name))
+}
+
 /// Exclusive advisory file lock via `flock(2)`. Retries on `EINTR`; released automatically on drop.
 pub struct FileLock {
     file: File,
@@ -596,6 +650,39 @@ pub fn configure_child_process(
     }
 }
 
+/// Bit capacity of `libc::cpu_set_t` (1024 on 64-bit Linux). Use this instead of
+/// `libc::CPU_SETSIZE`, which defaults to 128 on `linux-musl` in `libc` 0.2.
+#[cfg(target_os = "linux")]
+const LINUX_CPU_SET_BITS: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
+
+#[cfg(target_os = "linux")]
+fn cpu_set_to_ids(set: &libc::cpu_set_t) -> Vec<u32> {
+    let mut out = Vec::new();
+    for cpu in 0..LINUX_CPU_SET_BITS {
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            out.push(cpu as u32);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_set_from_ids(cpus: &[u32]) -> (libc::cpu_set_t, usize) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut added = 0usize;
+        for &cpu in cpus {
+            let idx = cpu as usize;
+            if idx < LINUX_CPU_SET_BITS {
+                libc::CPU_SET(idx, &mut set);
+                added += 1;
+            }
+        }
+        (set, added)
+    }
+}
+
 /// Detect the CPU IDs currently allowed for this process.
 #[cfg(target_os = "linux")]
 pub fn detect_allowed_cpus() -> Vec<u32> {
@@ -606,13 +693,7 @@ pub fn detect_allowed_cpus() -> Vec<u32> {
         if rc != 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for cpu in 0..(libc::CPU_SETSIZE as usize) {
-            if libc::CPU_ISSET(cpu, &set) {
-                out.push(cpu as u32);
-            }
-        }
-        out
+        cpu_set_to_ids(&set)
     }
 }
 
@@ -623,26 +704,15 @@ pub fn detect_allowed_cpus() -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 fn apply_linux_affinity(cpus: &[u32]) -> io::Result<()> {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let mut added = 0usize;
-        for &cpu in cpus {
-            let idx = cpu as usize;
-            if idx < libc::CPU_SETSIZE as usize {
-                libc::CPU_SET(idx, &mut set);
-                added += 1;
-            }
-        }
-        if added == 0 {
-            return Ok(());
-        }
-        let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+    let (set, added) = cpu_set_from_ids(cpus);
+    if added == 0 {
+        return Ok(());
     }
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2521,5 +2591,54 @@ mod tests {
             pid1_tree.live.iter().map(|x| x.pid).collect::<Vec<_>>(),
             vec![100, 101]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cpu_set_handles_cpus_above_128() {
+        const { assert!(LINUX_CPU_SET_BITS >= 1024) };
+        let ids = [0, 127, 128, 255];
+        let (set, added) = cpu_set_from_ids(&ids);
+        assert_eq!(added, ids.len());
+        assert_eq!(cpu_set_to_ids(&set), ids);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_live_exe_recovers_from_deleted_homebrew_cellar_path() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("rationd-live-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let v1_bin = root.join("Cellar/ration/0.1.0/bin");
+        let v2_bin = root.join("Cellar/ration/0.2.0/bin");
+        std::fs::create_dir_all(&v1_bin).unwrap();
+        std::fs::create_dir_all(&v2_bin).unwrap();
+        std::fs::create_dir_all(root.join("opt")).unwrap();
+
+        let v1_exe = v1_bin.join("ration");
+        let v2_exe = v2_bin.join("ration");
+        std::fs::write(&v1_exe, b"v1").unwrap();
+        std::fs::write(&v2_exe, b"v2").unwrap();
+        std::fs::set_permissions(&v2_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let v1_canon = std::fs::canonicalize(&v1_exe).unwrap();
+        let v2_canon = std::fs::canonicalize(&v2_exe).unwrap();
+        let prefix_canon = std::fs::canonicalize(&root).unwrap();
+
+        let opt_link = root.join("opt/ration");
+        symlink("../Cellar/ration/0.2.0", &opt_link).unwrap();
+        std::fs::remove_dir_all(root.join("Cellar/ration/0.1.0")).unwrap();
+
+        let expected_opt_bin = prefix_canon.join("opt/ration/bin/ration");
+        let recovered = resolve_live_exe(&v1_canon);
+        assert_eq!(recovered, expected_opt_bin);
+        assert_eq!(std::fs::canonicalize(&recovered).unwrap(), v2_canon);
+
+        // Live paths also stay on the unversioned `opt` link rather than pinning to Cellar.
+        assert_eq!(resolve_live_exe(&expected_opt_bin), expected_opt_bin);
+        assert_eq!(resolve_live_exe(&v2_canon), expected_opt_bin);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

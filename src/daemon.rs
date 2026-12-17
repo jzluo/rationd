@@ -757,11 +757,13 @@ pub fn run_daemon(
         None
     };
 
-    // Remember the canonical executable path and identity so we notice upgrades even on Linux
-    // where `/proc/self/exe` becomes "(deleted)" after replacement.
+    // Track the stable executable path and identity so upgrades are detected both on Linux (where
+    // `/proc/self/exe` becomes "(deleted)") and on Homebrew (where `opt/<formula>` repoints to the
+    // new Cellar version even when the old Cellar directory is still on disk).
     let exe_identity = std::env::current_exe()
         .and_then(fs::canonicalize)
         .ok()
+        .map(|canon| sys::stable_exe_path(&canon))
         .and_then(|path| sys::exe_id(&path).ok().map(|id| (path, id)));
 
     sys::install_shutdown_signal_handlers();
