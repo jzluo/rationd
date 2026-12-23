@@ -383,7 +383,12 @@ fn render_running(out: &mut String, snap: &StatusSnapshot, now: u64, opts: Rende
                 .map(|j| Cell::styled(cpuset::format_cpulist(&j.assigned_cpus), DIM)),
         ),
     ];
-    let shrink_steps = [shrink("DIR", 22), shrink("JOB", 12), shrink("DIR", 10)];
+    let shrink_steps = [
+        shrink("DIR", 22),
+        shrink("CORES", 14),
+        shrink("JOB", 12),
+        shrink("DIR", 10),
+    ];
     render_table(out, cols, &shrink_steps, opts);
 }
 

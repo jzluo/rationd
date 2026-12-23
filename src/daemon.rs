@@ -1,5 +1,4 @@
 use crate::config::{self, EffectiveConfig};
-use crate::cpuset::CpuPool;
 use crate::protocol::{
     JobId, JobOrigin, JobState, JobSummary, LogStream, MAX_WIRE_LINE_BYTES, Mode, Request,
     Response, read_bounded_line,
@@ -795,8 +794,6 @@ pub fn run_daemon(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(1)
         .max(max_log_id + 1);
-    let cpu_topo = sys::detect_cpu_topology(&cfg.cpu_pool_ids);
-    let cpu_pool = CpuPool::with_topology(cfg.cpu_pool_ids.clone(), &cpu_topo);
     let mut scheduler = Scheduler::new(SchedulerConfig {
         initial_next_id,
         max_cpus: cfg.max_cpus,
@@ -804,7 +801,7 @@ pub fn run_daemon(
         default_cpus: cfg.default_cpus,
         max_mem_mb: cfg.max_mem_mb,
         env_max_mem_mb: cfg.env_max_mem_mb,
-        cpu_pool,
+        cpu_pool: cfg.cpu_pool_ids.clone(),
         shared_qos: cfg.shared_qos,
         hardware: cfg.hardware.clone(),
         hostname: sys::hostname(),

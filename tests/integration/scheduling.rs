@@ -162,7 +162,7 @@ fn dependencies_after_and_after_any_end_to_end() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_cpu_pool_pins_disjoint_slices_at_kernel_level() {
+fn linux_cpu_pool_fences_jobs_to_pool_at_kernel_level() {
     use std::os::unix::process::CommandExt;
 
     let env = TestEnv::new("linux-pin");
@@ -191,9 +191,8 @@ fn linux_cpu_pool_pins_disjoint_slices_at_kernel_level() {
         return;
     }
 
-    // When >= 3 CPUs are available (including 4-core GitHub Actions runners), exclude `allowed[0]`
-    // via sched_setaffinity while still listing it in RATION_CPU_POOL so we also verify
-    // non-zero-based OS affinity masks and cpu_pool intersection against OS affinity.
+    // When >= 3 CPUs are available, exclude `allowed[0]` via sched_setaffinity while still listing
+    // it in RATION_CPU_POOL so we also verify non-zero-based OS affinity intersection.
     let (pool_ids, raw_pool_spec, restrict_affinity) = if allowed.len() >= 3 {
         let slice = &allowed[1..3];
         (
@@ -242,35 +241,20 @@ fn linux_cpu_pool_pins_disjoint_slices_at_kernel_level() {
             .success()
     );
 
-    // Two concurrent 1-core shared jobs must get disjoint 1-core slices from `pool_ids`
-    // and `nproc` inside each must report 1 (proving real sched_setaffinity enforcement).
-    let j1 = make_cmd(&[
-        "-c",
-        "1",
-        "-q",
-        "--",
-        "/bin/sh",
-        "-c",
-        "echo NPROC=$(nproc) LIST=$RATION_CPU_LIST; sleep 0.4",
-    ])
-    .stdout(Stdio::piped())
-    .spawn()
-    .unwrap();
+    // Explicit `cpu_pool` acts as a pool fence: concurrent `-c 1` jobs both receive the full
+    // pool mask (`pool_ids`), leaving core scheduling to the OS.
+    let probe_mask = "echo ALLOWED=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) LIST=$RATION_CPU_LIST; sleep 0.3";
+    let j1 = make_cmd(&["-c", "1", "-q", "--", "/bin/sh", "-c", probe_mask])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
 
-    thread::sleep(Duration::from_millis(80));
+    thread::sleep(Duration::from_millis(60));
 
-    let j2 = make_cmd(&[
-        "-c",
-        "1",
-        "-q",
-        "--",
-        "/bin/sh",
-        "-c",
-        "echo NPROC=$(nproc) LIST=$RATION_CPU_LIST; sleep 0.4",
-    ])
-    .stdout(Stdio::piped())
-    .spawn()
-    .unwrap();
+    let j2 = make_cmd(&["-c", "1", "-q", "--", "/bin/sh", "-c", probe_mask])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     let o1 = String::from_utf8_lossy(&j1.wait_with_output().unwrap().stdout)
         .trim()
@@ -279,53 +263,42 @@ fn linux_cpu_pool_pins_disjoint_slices_at_kernel_level() {
         .trim()
         .to_string();
 
-    assert!(o1.starts_with("NPROC=1 "), "o1={o1}");
-    assert!(o2.starts_with("NPROC=1 "), "o2={o2}");
-    let parse_list = |out: &str| -> std::collections::BTreeSet<u32> {
+    let parse_field = |out: &str, prefix: &str| -> std::collections::BTreeSet<u32> {
         let spec = out
-            .split("LIST=")
-            .nth(1)
-            .unwrap_or("")
             .split_whitespace()
-            .next()
+            .find_map(|tok| tok.strip_prefix(prefix))
             .unwrap_or("");
-        let mut set = std::collections::BTreeSet::new();
-        for part in spec.split(',').filter(|s| !s.is_empty()) {
-            if let Some((a, b)) = part.split_once('-') {
-                set.extend(a.parse::<u32>().unwrap()..=b.parse::<u32>().unwrap());
-            } else {
-                set.insert(part.parse::<u32>().unwrap());
-            }
-        }
-        set
+        parse_cpu_set(spec)
     };
     let expected_all: std::collections::BTreeSet<u32> = pool_ids.iter().copied().collect();
-    let s1 = parse_list(&o1);
-    let s2 = parse_list(&o2);
-    assert_eq!(s1.len(), 1, "o1={o1}");
-    assert_eq!(s2.len(), 1, "o2={o2}");
-    assert!(
-        s1.is_disjoint(&s2),
-        "concurrent jobs must receive disjoint CPU slices: {o1} vs {o2}"
-    );
-    let union: std::collections::BTreeSet<u32> = s1.union(&s2).copied().collect();
-    assert_eq!(union, expected_all, "o1={o1} o2={o2}");
+    assert_eq!(parse_field(&o1, "ALLOWED="), expected_all, "o1={o1}");
+    assert_eq!(parse_field(&o1, "LIST="), expected_all, "o1={o1}");
+    assert_eq!(parse_field(&o2, "ALLOWED="), expected_all, "o2={o2}");
+    assert_eq!(parse_field(&o2, "LIST="), expected_all, "o2={o2}");
 
-    // Exclusive inside explicit pool gets both CPUs of the pool.
+    // Exclusive inside explicit pool also gets the full pool fence.
     let ex = make_cmd(&[
         "--exclusive",
         "-q",
         "--",
         "/bin/sh",
         "-c",
-        "echo NPROC=$(nproc) LIST=$RATION_CPU_LIST",
+        "echo ALLOWED=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) LIST=$RATION_CPU_LIST",
     ])
     .output()
     .unwrap();
     assert!(ex.status.success());
     let ex_out = String::from_utf8_lossy(&ex.stdout).trim().to_string();
-    assert!(ex_out.starts_with("NPROC=2 "), "ex_out={ex_out}");
-    assert_eq!(parse_list(&ex_out), expected_all, "ex_out={ex_out}");
+    assert_eq!(
+        parse_field(&ex_out, "ALLOWED="),
+        expected_all,
+        "ex_out={ex_out}"
+    );
+    assert_eq!(
+        parse_field(&ex_out, "LIST="),
+        expected_all,
+        "ex_out={ex_out}"
+    );
 }
 
 #[test]
@@ -1033,4 +1006,320 @@ fn default_budget_uses_all_resources_and_exclusive_respects_budget() {
     let st: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
     assert_eq!(st["max_cpus"].as_u64(), Some(host_cpus));
     assert_eq!(st["max_mem_mb"], host_mem);
+}
+
+#[test]
+fn help_documents_cpu_pool() {
+    let env = TestEnv::new("cpu-pool-help");
+
+    let help = env.run(&["--help"]);
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_txt.contains("RATION_CPU_POOL"),
+        "help missing cpu_pool docs: {help_txt}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cpu_set(spec: &str) -> std::collections::BTreeSet<u32> {
+    let mut set = std::collections::BTreeSet::new();
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            set.extend(a.parse::<u32>().unwrap()..=b.parse::<u32>().unwrap());
+        } else {
+            set.insert(part.parse::<u32>().unwrap());
+        }
+    }
+    set
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_pool_opt_in_fence_taskset_and_fail_closed() {
+    let env = TestEnv::new("linux-optin-pool");
+
+    // 1. Default (no RATION_CPU_POOL, no config.json): cpu_pool is unset and jobs stay unpinned.
+    let cfg_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .arg("config")
+        .output()
+        .unwrap();
+    assert!(
+        cfg_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    assert!(
+        cfg.get("cpu_pool").is_none(),
+        "Linux cpu_pool must be opt-in by default: {cfg}"
+    );
+    let allowed_spec = cfg["hardware"]["allowed_cpus_list"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if allowed_spec.is_empty() {
+        return;
+    }
+    let host_allowed = parse_cpu_set(&allowed_spec);
+
+    let unpinned_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .args([
+            "-c",
+            "1",
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s|%s\\n' \"$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)\" \"${RATION_CPU_LIST:-unset}\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unpinned_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&unpinned_out.stderr)
+    );
+    let unpinned_line = String::from_utf8_lossy(&unpinned_out.stdout);
+    let (mask_str, list_str) = unpinned_line.trim().split_once('|').unwrap();
+    assert_eq!(parse_cpu_set(mask_str), host_allowed);
+    assert_eq!(list_str, "unset");
+
+    // 2. Explicit opt-out tokens ("none", "off") leave cpu_pool unset.
+    for opt in ["none", "off"] {
+        let off_out = env
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env("RATION_CPU_POOL", opt)
+            .arg("config")
+            .output()
+            .unwrap();
+        assert!(off_out.status.success());
+        let off_cfg: Value = serde_json::from_slice(&off_out.stdout).unwrap();
+        assert!(
+            off_cfg.get("cpu_pool").is_none(),
+            "RATION_CPU_POOL={opt} must disable cpu_pool: {off_cfg}"
+        );
+    }
+
+    // 3. Session-wide `taskset` preserves inherited affinity without widening the daemon.
+    if host_allowed.len() >= 4 && Command::new("taskset").arg("--version").output().is_ok() {
+        let first_two: Vec<u32> = host_allowed.iter().copied().take(2).collect();
+        let ts_spec = format!("{},{}", first_two[0], first_two[1]);
+        let ts_set: std::collections::BTreeSet<u32> = first_two.into_iter().collect();
+        let env_sess = TestEnv::new("linux-session-taskset");
+        let bin_str = env_sess.bin.to_str().unwrap();
+        let script = format!(
+            "id=$('{bin_str}' submit --id-only -c 1 -- /bin/sh -c 'awk \"/^Cpus_allowed_list:/{{print \\$2}}\" /proc/self/status') && '{bin_str}' wait \"$id\" -t 10 >/dev/null && '{bin_str}' logs --stdout \"$id\""
+        );
+        let sess_out = Command::new("taskset")
+            .args(["-c", &ts_spec, "/bin/sh", "-c", &script])
+            .env("RATION_STATE_DIR", &env_sess.dir)
+            .env("RATION_SOCKET", &env_sess.sock)
+            .env("RATION_CONFIG", env_sess.dir.join("config.json"))
+            .env("RATION_SHARED_QOS", "none")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_HELD")
+            .env_remove("RATION_CPU_LIST")
+            .output()
+            .unwrap();
+        assert!(
+            sess_out.status.success(),
+            "session-wide taskset submit failed: stderr={}",
+            String::from_utf8_lossy(&sess_out.stderr)
+        );
+        let sub_allowed = parse_cpu_set(String::from_utf8_lossy(&sess_out.stdout).trim());
+        assert_eq!(
+            sub_allowed, ts_set,
+            "session-wide taskset submit must stay confined to {ts_spec}: got {sub_allowed:?}"
+        );
+        let sess_st: Value =
+            serde_json::from_slice(&env_sess.run(&["status", "--json"]).stdout).unwrap();
+        assert!(
+            sess_st["max_cpus"].as_u64().unwrap() <= 2,
+            "session-wide taskset daemon widened max_cpus: {sess_st}"
+        );
+    }
+
+    // 4. Explicit `cpu_pool` rejects disjoint `taskset` foreground callers, intersects overlapping
+    //    callers, falls back inside `cfg.cpu_pool_ids` when the daemon is unavailable, and fails
+    //    closed on bad config.
+    if host_allowed.len() >= 4 && Command::new("taskset").arg("--version").output().is_ok() {
+        let cpus_vec: Vec<u32> = host_allowed.iter().copied().collect();
+        let pool_spec = format!("{},{}", cpus_vec[2], cpus_vec[3]);
+        let ts_disjoint = format!("{},{}", cpus_vec[0], cpus_vec[1]);
+        let ts_overlap = format!("{},{}", cpus_vec[1], cpus_vec[2]);
+        let env_exp = TestEnv::new("linux-explicit-disjoint");
+        let start_out = env_exp
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env("RATION_CPU_POOL", &pool_spec)
+            .args(["-q", "-c", "1", "--", "true"])
+            .output()
+            .unwrap();
+        assert!(
+            start_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+
+        let bad_ts = Command::new("taskset")
+            .args([
+                "-c",
+                &ts_disjoint,
+                env_exp.bin.to_str().unwrap(),
+                "-c",
+                "1",
+                "-q",
+                "--",
+                "true",
+            ])
+            .env("RATION_STATE_DIR", &env_exp.dir)
+            .env("RATION_SOCKET", &env_exp.sock)
+            .env("RATION_CONFIG", env_exp.dir.join("config.json"))
+            .env("RATION_SHARED_QOS", "none")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_HELD")
+            .env_remove("RATION_CPU_LIST")
+            .output()
+            .unwrap();
+        assert!(
+            !bad_ts.status.success(),
+            "disjoint taskset against daemon cpu_pool must fail: stderr={}",
+            String::from_utf8_lossy(&bad_ts.stderr),
+        );
+        let err = String::from_utf8_lossy(&bad_ts.stderr);
+        assert!(
+            err.contains("do not overlap caller CPU affinity"),
+            "unexpected error for disjoint taskset: {err}"
+        );
+
+        let overlap_ts = Command::new("taskset")
+            .args([
+                "-c",
+                &ts_overlap,
+                env_exp.bin.to_str().unwrap(),
+                "-c",
+                "1",
+                "-q",
+                "--",
+                "/bin/sh",
+                "-c",
+                "awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status",
+            ])
+            .env("RATION_STATE_DIR", &env_exp.dir)
+            .env("RATION_SOCKET", &env_exp.sock)
+            .env("RATION_CONFIG", env_exp.dir.join("config.json"))
+            .env("RATION_SHARED_QOS", "none")
+            .env("RATION_CPU_POOL", &pool_spec)
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_HELD")
+            .env_remove("RATION_CPU_LIST")
+            .output()
+            .unwrap();
+        assert!(
+            overlap_ts.status.success(),
+            "overlapping taskset failed: stderr={}",
+            String::from_utf8_lossy(&overlap_ts.stderr)
+        );
+        let overlap_mask = parse_cpu_set(String::from_utf8_lossy(&overlap_ts.stdout).trim());
+        assert_eq!(
+            overlap_mask,
+            [cpus_vec[2]].into_iter().collect(),
+            "overlapping taskset must narrow to intersection without widening"
+        );
+
+        // When the daemon is unavailable, unscheduled fallback runs inside `cfg.cpu_pool_ids`.
+        let bad_sock = env_exp.dir.join("a".repeat(120)).join("rationd.sock");
+        let fallback = env_exp
+            .cmd()
+            .env("RATION_SOCKET", &bad_sock)
+            .env("RATION_CPU_POOL", &pool_spec)
+            .env_remove("RATION_MAX_CPUS")
+            .args([
+                "-c",
+                "1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            fallback.status.success(),
+            "unscheduled fallback with cpu_pool failed: stderr={}",
+            String::from_utf8_lossy(&fallback.stderr)
+        );
+        assert_eq!(
+            parse_cpu_set(String::from_utf8_lossy(&fallback.stdout).trim()),
+            parse_cpu_set(&pool_spec),
+            "unscheduled fallback did not pin to cfg.cpu_pool_ids"
+        );
+
+        // `RATION_CPU_POOL=""` overrides a file-configured `cpu_pool`.
+        let env_cfg = TestEnv::new("linux-pool-cfg-override");
+        std::fs::write(
+            env_cfg.dir.join("config.json"),
+            format!(r#"{{"cpu_pool": "{pool_spec}"}}"#),
+        )
+        .unwrap();
+        let empty_override = env_cfg
+            .cmd()
+            .env("RATION_CPU_POOL", "")
+            .env_remove("RATION_MAX_CPUS")
+            .arg("config")
+            .output()
+            .unwrap();
+        assert!(empty_override.status.success());
+        let empty_cfg: Value = serde_json::from_slice(&empty_override.stdout).unwrap();
+        assert!(
+            empty_cfg.get("cpu_pool").is_none(),
+            "RATION_CPU_POOL=\"\" must override file cpu_pool: {empty_cfg}"
+        );
+
+        let partial_bad = format!("{},999999", cpus_vec[0]);
+        for bad_pool in ["auto", "999999", "not-a-cpulist", partial_bad.as_str()] {
+            let env_bad = TestEnv::new("linux-bad-explicit-pool");
+            let bad_out = env_bad
+                .cmd()
+                .env("RATION_CPU_POOL", bad_pool)
+                .env_remove("RATION_MAX_CPUS")
+                .args(["-c", "1", "--", "true"])
+                .output()
+                .unwrap();
+            assert!(!bad_out.status.success());
+            let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+            assert!(
+                bad_err.contains("invalid configuration")
+                    && !bad_err.contains("running without scheduling"),
+                "invalid explicit cpu_pool '{bad_pool}' fell back unexpectedly: stderr={bad_err}"
+            );
+            // Local `submit` against a running daemon must also fail closed on invalid config.
+            let bad_sub = env
+                .cmd()
+                .env("RATION_CPU_POOL", bad_pool)
+                .env_remove("RATION_MAX_CPUS")
+                .args(["submit", "-c", "1", "--", "true"])
+                .output()
+                .unwrap();
+            assert!(
+                !bad_sub.status.success(),
+                "submit with invalid cpu_pool '{bad_pool}' must fail closed"
+            );
+            assert!(
+                String::from_utf8_lossy(&bad_sub.stderr).contains("invalid configuration"),
+                "stderr={}",
+                String::from_utf8_lossy(&bad_sub.stderr)
+            );
+        }
+    }
 }

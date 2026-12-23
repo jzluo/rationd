@@ -379,7 +379,9 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     let ration_cpus = if spec.effective_cpus > 0 {
         spec.effective_cpus
     } else if !spec.assigned_cpus.is_empty() {
-        spec.assigned_cpus.len() as u32
+        (spec.assigned_cpus.len() as u32)
+            .min(spec.host_total_cpus.max(1))
+            .max(1)
     } else {
         spec.host_total_cpus
     };
@@ -394,10 +396,13 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
         cmd.env("RATION_MEM_MB", spec.mem_mb.to_string());
     }
 
+    let assigned_is_subset = !spec.assigned_cpus.is_empty()
+        && ((spec.assigned_cpus.len() as u32) < spec.host_total_cpus
+            || spec.effective_cpus < spec.assigned_cpus.len() as u32);
     let apply_thread_caps = spec.env_caps
         && spec.effective_cpus > 0
         && (spec.explicit_cpu_cap
-            || !spec.assigned_cpus.is_empty()
+            || assigned_is_subset
             || spec.effective_cpus < spec.host_total_cpus);
 
     if apply_thread_caps {

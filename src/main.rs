@@ -1262,8 +1262,9 @@ fn handle_budget_local(
     if max_mem_mb == Some(0) {
         return Err("max_mem must be > 0".to_string());
     }
-    let ceiling = if !cfg.cpu_pool_ids.is_empty() {
-        cfg.cpu_pool_ids.len() as u32
+    let pool_len = cfg.cpu_pool_ids.len();
+    let ceiling = if pool_len > 0 {
+        pool_len as u32
     } else {
         cfg.hardware
             .total_cpus
@@ -2364,7 +2365,7 @@ fn print_global_help() {
             "  RATION_MAX_CPUS            Override CPU budget\n",
             "  RATION_DEFAULT_CPUS        Default -c reservation for shared jobs (default: max_cpus; 0 for unrationed)\n",
             "  RATION_MAX_MEM             Override memory budget (e.g. 48G)\n",
-            "  RATION_CPU_POOL            Linux CPU list to pin jobs to (e.g. 0-63 or 0-15,32-47)\n",
+            "  RATION_CPU_POOL            Linux CPU list to restrict jobs to (e.g. 0-63; unset leaves jobs unpinned)\n",
             "  RATION_SHARED_QOS          Override shared QoS (auto|background|none)\n",
             "  RATION_IDLE_SECS           Auto-exit daemon after N idle seconds (default: 600; 0 disables)\n",
             "  RATION_ALLOW_SUBMIT        Set to 0/false for lease-only mode (disables `submit`)\n",

@@ -41,13 +41,12 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
-    pub fn detect() -> Self {
-        let allowed = detect_allowed_cpus();
+    /// Detect host or container hardware using the given allowed CPU list.
+    pub fn detect_with_allowed(allowed: Vec<u32>) -> Self {
         let avail = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1)
             .max(1);
-        // Honor both OS affinity masks and container cgroup CPU quotas (`available_parallelism`).
         let total_cpus = if !allowed.is_empty() {
             (allowed.len() as u32).min(avail).max(1)
         } else {
@@ -621,8 +620,9 @@ pub fn configure_child_process(
     affinity_cpus: &[u32],
     min_nice: Option<i32>,
 ) {
+    // Pre-build the affinity bitmask before `fork()` so `pre_exec` stays strictly async-signal-safe.
     #[cfg(target_os = "linux")]
-    let cpus_owned: Vec<u32> = affinity_cpus.to_vec();
+    let affinity_mask = affinity_mask_from_ids(affinity_cpus);
     #[cfg(not(target_os = "linux"))]
     let _ = affinity_cpus;
 
@@ -642,195 +642,125 @@ pub fn configure_child_process(
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, target);
             }
             #[cfg(target_os = "linux")]
-            if !cpus_owned.is_empty() {
-                apply_linux_affinity(&cpus_owned)?;
+            if !affinity_mask.is_empty() && apply_linux_affinity_mask(&affinity_mask) != 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
 }
 
-/// Bit capacity of `libc::cpu_set_t` (1024 on 64-bit Linux). Use this instead of
-/// `libc::CPU_SETSIZE`, which defaults to 128 on `linux-musl` in `libc` 0.2.
-#[cfg(target_os = "linux")]
-const LINUX_CPU_SET_BITS: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
+/// Maximum affinity mask buffer size in bytes (65,536 CPUs, matching `cpuset::MAX_CPU_ID`).
+#[cfg(any(target_os = "linux", test))]
+const MAX_AFFINITY_MASK_BYTES: usize = 8192;
 
-#[cfg(target_os = "linux")]
-fn cpu_set_to_ids(set: &libc::cpu_set_t) -> Vec<u32> {
+#[cfg(any(target_os = "linux", test))]
+fn affinity_mask_from_ids(cpus: &[u32]) -> Vec<usize> {
+    let Some(&max_cpu) = cpus.iter().max() else {
+        return Vec::new();
+    };
+    let word_bytes = std::mem::size_of::<usize>();
+    let word_bits = usize::BITS as usize;
+    let max_bits = MAX_AFFINITY_MASK_BYTES * 8;
+    let capped_max = (max_cpu as usize).min(max_bits.saturating_sub(1));
+    let min_words = (128 / word_bytes).max(1);
+    let needed_words = (capped_max / word_bits) + 1;
+    let mut mask = vec![0usize; needed_words.max(min_words)];
+    let mut added = 0usize;
+    for &cpu in cpus {
+        let idx = cpu as usize;
+        if idx < max_bits {
+            mask[idx / word_bits] |= 1usize << (idx % word_bits);
+            added += 1;
+        }
+    }
+    if added == 0 { Vec::new() } else { mask }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn affinity_mask_to_ids(mask: &[usize], valid_bytes: usize) -> Vec<u32> {
+    let word_bytes = std::mem::size_of::<usize>();
+    let word_bits = usize::BITS as usize;
+    let valid_words = (valid_bytes / word_bytes).min(mask.len());
     let mut out = Vec::new();
-    for cpu in 0..LINUX_CPU_SET_BITS {
-        if unsafe { libc::CPU_ISSET(cpu, set) } {
-            out.push(cpu as u32);
+    for (wi, &word) in mask.iter().take(valid_words).enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            out.push((wi * word_bits + bit) as u32);
+            w &= w - 1;
         }
     }
     out
 }
 
-#[cfg(target_os = "linux")]
-fn cpu_set_from_ids(cpus: &[u32]) -> (libc::cpu_set_t, usize) {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let mut added = 0usize;
-        for &cpu in cpus {
-            let idx = cpu as usize;
-            if idx < LINUX_CPU_SET_BITS {
-                libc::CPU_SET(idx, &mut set);
-                added += 1;
-            }
-        }
-        (set, added)
-    }
-}
-
-/// Detect the CPU IDs currently allowed for this process.
+/// Detect the CPU IDs allowed for this process via `SYS_sched_getaffinity`, growing the buffer
+/// dynamically for hosts with >1024 CPUs (and avoiding musl's 128-bit `CPU_SETSIZE`).
 #[cfg(target_os = "linux")]
 pub fn detect_allowed_cpus() -> Vec<u32> {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let rc = libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set);
-        if rc != 0 {
-            return Vec::new();
+    let word_bytes = std::mem::size_of::<usize>();
+    let mut words = (128 / word_bytes).max(1);
+    let max_words = (MAX_AFFINITY_MASK_BYTES / word_bytes).max(words);
+    loop {
+        let mut buf = vec![0usize; words];
+        let byte_len = buf.len() * word_bytes;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_getaffinity,
+                0 as libc::pid_t,
+                byte_len,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc >= 0 {
+            return affinity_mask_to_ids(&buf, rc as usize);
         }
-        cpu_set_to_ids(&set)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn detect_allowed_cpus() -> Vec<u32> {
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn apply_linux_affinity(cpus: &[u32]) -> io::Result<()> {
-    let (set, added) = cpu_set_from_ids(cpus);
-    if added == 0 {
-        return Ok(());
-    }
-    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub fn detect_cpu_topology(cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    detect_cpu_topology_from(Path::new("/sys/devices/system/cpu"), cpus)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn detect_cpu_topology(_cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    Vec::new()
-}
-
-/// Detect physical-core (SMT sibling) and shared last-level cache (LLC) grouping keys
-/// for `cpus` from a Linux `/sys/devices/system/cpu`-shaped directory.
-#[cfg(any(target_os = "linux", test))]
-fn detect_cpu_topology_from(cpu_root: &Path, cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    use crate::cpuset::{CpuTopo, UNKNOWN_LLC, parse_cpulist};
-    use std::collections::BTreeMap;
-
-    if cpus.is_empty() || !cpu_root.exists() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) && words < max_words {
+            words = (words * 2).min(max_words);
+            continue;
+        }
         return Vec::new();
     }
+}
 
-    let mut core_cache: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
-    let mut llc_cache: BTreeMap<u32, u32> = BTreeMap::new();
+#[cfg(not(target_os = "linux"))]
+pub fn detect_allowed_cpus() -> Vec<u32> {
+    Vec::new()
+}
 
-    // Pass 1a: discover SMT sibling groups across all pool CPUs without caching failures,
-    // so a sibling with readable sysfs fills in one whose files were missing.
-    for &cpu in cpus {
-        if core_cache.contains_key(&cpu) {
-            continue;
-        }
-        let topo_dir = cpu_root.join(format!("cpu{cpu}/topology"));
-        let siblings = std::fs::read_to_string(topo_dir.join("thread_siblings_list"))
-            .or_else(|_| std::fs::read_to_string(topo_dir.join("core_cpus_list")))
-            .ok()
-            .and_then(|s| parse_cpulist(&s).ok())
-            .filter(|list| list.contains(&cpu));
-        if let Some(list) = siblings {
-            let entry = (list[0], list.len());
-            for &s in &list {
-                core_cache.insert(s, entry);
-            }
-        }
+/// Async-signal-safe `sched_setaffinity(0, ...)` supporting >1024 CPUs (and musl).
+/// Returns the raw syscall return code (`0` on success, `-1` on error with `errno` set).
+#[cfg(target_os = "linux")]
+unsafe fn apply_linux_affinity_mask(mask: &[usize]) -> libc::c_long {
+    if mask.is_empty() {
+        return 0;
     }
-
-    // Pass 1b: discover shared multi-core LLCs using finalized sibling counts.
-    for &cpu in cpus {
-        if llc_cache.contains_key(&cpu) {
-            continue;
-        }
-        let sib_count = core_cache.get(&cpu).map_or(1, |&(_, n)| n);
-        let cache_dir = cpu_root.join(format!("cpu{cpu}/cache"));
-        let mut best: Option<(u32, Vec<u32>)> = None;
-        for idx in 0..16u32 {
-            let idx_dir = cache_dir.join(format!("index{idx}"));
-            if !idx_dir.exists() {
-                break;
-            }
-            if let Ok(kind) = std::fs::read_to_string(idx_dir.join("type"))
-                && kind.trim().eq_ignore_ascii_case("instruction")
-            {
-                continue;
-            }
-            let Some(level) = std::fs::read_to_string(idx_dir.join("level"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Some(shared) = std::fs::read_to_string(idx_dir.join("shared_cpu_list"))
-                .ok()
-                .and_then(|s| parse_cpulist(&s).ok())
-                .filter(|list| list.contains(&cpu))
-            else {
-                continue;
-            };
-            // Only treat a cache as a shared LLC when it spans multiple physical cores;
-            // filtering inside the loop ensures an unshared synthetic L3 leaf in a VM
-            // cannot shadow a valid cluster-shared L2.
-            if level < 2 || shared.len() <= sib_count {
-                continue;
-            }
-            let better = match &best {
-                None => true,
-                Some((best_lvl, best_shared)) => {
-                    (level, shared.len()) > (*best_lvl, best_shared.len())
-                }
-            };
-            if better {
-                best = Some((level, shared));
-            }
-        }
-
-        if let Some((_, shared)) = best {
-            let id = shared[0];
-            for &s in &shared {
-                llc_cache.insert(s, id);
-            }
-        }
+    let byte_len = std::mem::size_of_val(mask);
+    unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0 as libc::pid_t,
+            byte_len,
+            mask.as_ptr(),
+        )
     }
+}
 
-    // Pass 2: emit finalized topology so every known sibling shares one core and LLC.
-    cpus.iter()
-        .map(|&cpu| {
-            let core_id = core_cache.get(&cpu).map_or(cpu, |&(id, _)| id);
-            let llc_id = llc_cache
-                .get(&cpu)
-                .or_else(|| llc_cache.get(&core_id))
-                .copied()
-                .unwrap_or(UNKNOWN_LLC);
-            CpuTopo {
-                cpu,
-                llc: llc_id,
-                core: core_id,
-            }
-        })
-        .collect()
+/// Return present Linux CPU IDs from `/sys/devices/system/cpu/present` (falling back to
+/// `online`), or an empty list if unavailable.
+#[cfg(target_os = "linux")]
+pub fn detect_present_cpus() -> Vec<u32> {
+    std::fs::read_to_string("/sys/devices/system/cpu/present")
+        .or_else(|_| std::fs::read_to_string("/sys/devices/system/cpu/online"))
+        .ok()
+        .and_then(|raw| crate::cpuset::parse_cpulist(raw.trim()).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_present_cpus() -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -2401,126 +2331,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_linux_sysfs_llc_smt_and_vm_guard() {
-        use crate::cpuset::{CpuTopo, UNKNOWN_LLC};
-
-        let root = std::env::temp_dir().join(format!("rationd-topo-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-
-        let write_file = |rel: &str, content: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, content).unwrap();
-        };
-
-        // EPYC-like CCD 0 (0-1 + SMT 128-129) and CCD 1 (8-9 + SMT 136-137) with L1/L2/L3.
-        for &(cpu, sibs, l3) in &[
-            (0, "0,128", "0-1,128-129"),
-            (1, "1,129", "0-1,128-129"),
-            (128, "0,128", "0-1,128-129"),
-            (8, "8,136", "8-9,136-137"),
-        ] {
-            write_file(&format!("cpu{cpu}/topology/thread_siblings_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index0/level"), "1");
-            write_file(&format!("cpu{cpu}/cache/index0/type"), "Data");
-            write_file(&format!("cpu{cpu}/cache/index0/shared_cpu_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index1/level"), "4");
-            write_file(&format!("cpu{cpu}/cache/index1/type"), "Instruction");
-            write_file(&format!("cpu{cpu}/cache/index1/shared_cpu_list"), "0-255");
-            write_file(&format!("cpu{cpu}/cache/index2/level"), "2");
-            write_file(&format!("cpu{cpu}/cache/index2/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index2/shared_cpu_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index3/level"), "3");
-            write_file(&format!("cpu{cpu}/cache/index3/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index3/shared_cpu_list"), l3);
-        }
-
-        // ARM-like cluster-shared L2 plus an unshared synthetic L3 leaf (must not shadow L2),
-        // using core_cpus_list fallback.
-        write_file("cpu16/topology/core_cpus_list", "16");
-        write_file("cpu16/cache/index0/level", "2");
-        write_file("cpu16/cache/index0/type", "Unified");
-        write_file("cpu16/cache/index0/shared_cpu_list", "16-19");
-        write_file("cpu16/cache/index1/level", "3");
-        write_file("cpu16/cache/index1/type", "Unified");
-        write_file("cpu16/cache/index1/shared_cpu_list", "16");
-
-        // VM with SMT2 + fake per-core L3 (shared_cpu_list == sib_count == 2): UNKNOWN_LLC + core 20.
-        for cpu in [20u32, 21] {
-            write_file(&format!("cpu{cpu}/topology/thread_siblings_list"), "20,21");
-            write_file(&format!("cpu{cpu}/cache/index0/level"), "3");
-            write_file(&format!("cpu{cpu}/cache/index0/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index0/shared_cpu_list"), "20-21");
-        }
-
-        // Partial sysfs: cpu30 lacks topology/cache files, while sibling cpu31 reports both.
-        write_file("cpu31/topology/thread_siblings_list", "30,31");
-        write_file("cpu31/cache/index0/level", "3");
-        write_file("cpu31/cache/index0/type", "Unified");
-        write_file("cpu31/cache/index0/shared_cpu_list", "30-33");
-
-        let got = detect_cpu_topology_from(&root, &[0, 1, 8, 16, 20, 21, 30, 31, 99, 128]);
-        assert_eq!(
-            got,
-            vec![
-                CpuTopo {
-                    cpu: 0,
-                    llc: 0,
-                    core: 0
-                },
-                CpuTopo {
-                    cpu: 1,
-                    llc: 0,
-                    core: 1
-                },
-                CpuTopo {
-                    cpu: 8,
-                    llc: 8,
-                    core: 8
-                },
-                CpuTopo {
-                    cpu: 16,
-                    llc: 16,
-                    core: 16
-                },
-                CpuTopo {
-                    cpu: 20,
-                    llc: UNKNOWN_LLC,
-                    core: 20
-                },
-                CpuTopo {
-                    cpu: 21,
-                    llc: UNKNOWN_LLC,
-                    core: 20
-                },
-                CpuTopo {
-                    cpu: 30,
-                    llc: 30,
-                    core: 30
-                },
-                CpuTopo {
-                    cpu: 31,
-                    llc: 30,
-                    core: 30
-                },
-                CpuTopo {
-                    cpu: 99,
-                    llc: UNKNOWN_LLC,
-                    core: 99
-                },
-                CpuTopo {
-                    cpu: 128,
-                    llc: 0,
-                    core: 0
-                },
-            ]
-        );
-
-        assert!(detect_cpu_topology_from(&root.join("nonexistent"), &[0, 1]).is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn parses_linux_proc_stat_info_with_tricky_comm_and_multithreaded_zombie() {
         let normal =
             b"42 (sleep) S 1 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 100 10\n";
@@ -2702,14 +2512,14 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_cpu_set_handles_cpus_above_128() {
-        const { assert!(LINUX_CPU_SET_BITS >= 1024) };
-        let ids = [0, 127, 128, 255];
-        let (set, added) = cpu_set_from_ids(&ids);
-        assert_eq!(added, ids.len());
-        assert_eq!(cpu_set_to_ids(&set), ids);
+    fn dynamic_affinity_mask_handles_cpus_above_1024() {
+        let ids = [0u32, 1, 127, 128, 255, 1023, 1024, 2047, 4096];
+        let mask = affinity_mask_from_ids(&ids);
+        let byte_len = std::mem::size_of_val(mask.as_slice());
+        assert!(byte_len >= 512);
+        assert_eq!(affinity_mask_to_ids(&mask, byte_len), ids);
+        assert!(affinity_mask_from_ids(&[]).is_empty());
     }
 
     #[test]

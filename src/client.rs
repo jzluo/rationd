@@ -1592,6 +1592,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         Some(n) => n > 0,
                         None => cfg.default_cpus.is_some_and(|d| d > 0),
                     };
+                    let assigned_cpus = cfg.cpu_pool_ids.as_slice();
                     let spec = SpawnSpec {
                         job_id: None,
                         daemon_socket: None,
@@ -1599,7 +1600,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         effective_cpus,
                         explicit_cpu_cap,
                         host_total_cpus: cfg.hardware.total_cpus,
-                        assigned_cpus: &[],
+                        assigned_cpus,
                         mem_mb: opts.mem_mb,
                         qos: config::ResolvedQos::None,
                         env_caps: opts.env_caps,
@@ -1732,6 +1733,22 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
         return Ok(130);
     }
+
+    // Never widen beyond the caller's kernel-allowed CPU affinity mask.
+    #[cfg(target_os = "linux")]
+    let caller_ceiling = sys::detect_allowed_cpus();
+    #[cfg(target_os = "linux")]
+    let assigned_cpus = if !assigned_cpus.is_empty() {
+        match constrain_assigned_cpus_for_caller(assigned_cpus, &caller_ceiling) {
+            Ok(cpus) => cpus,
+            Err(msg) => {
+                let _ = write_request(&mut stream, &Request::Release { exit_code: None });
+                return Err(msg);
+            }
+        }
+    } else {
+        assigned_cpus
+    };
 
     let spec = SpawnSpec {
         job_id: Some(job_id),
@@ -2279,6 +2296,34 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Client-side affinity guard: never widen a foreground job beyond `caller_ceiling`.
+/// Fails closed when a non-empty grant is disjoint from `caller_ceiling`.
+#[cfg(any(target_os = "linux", test))]
+fn constrain_assigned_cpus_for_caller(
+    assigned: Vec<u32>,
+    caller_ceiling: &[u32],
+) -> Result<Vec<u32>, String> {
+    if assigned.is_empty() || caller_ceiling.is_empty() {
+        return Ok(assigned);
+    }
+    let ceiling_set: std::collections::BTreeSet<u32> = caller_ceiling.iter().copied().collect();
+    if assigned.iter().all(|c| ceiling_set.contains(c)) {
+        return Ok(assigned);
+    }
+    let inter: Vec<u32> = assigned
+        .into_iter()
+        .filter(|c| ceiling_set.contains(c))
+        .collect();
+    if !inter.is_empty() {
+        Ok(inter)
+    } else {
+        Err(format!(
+            "granted CPUs do not overlap caller CPU affinity (allowed: {})",
+            crate::cpuset::format_cpulist(caller_ceiling)
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2389,5 +2434,35 @@ mod tests {
         let msg = format_ssh_failure("devbox", "devbox", None, "sh: ration: not found");
         assert!(msg.contains("https://github.com/jzluo/rationd#install"));
         assert!(msg.contains("ration_bin"));
+    }
+
+    #[test]
+    fn deliberate_taskset_mask_is_preserved_against_wider_daemon_grant() {
+        let caller_taskset = vec![4, 5, 6, 7];
+
+        // Disjoint non-empty grant fails closed.
+        let err = constrain_assigned_cpus_for_caller(vec![14, 15], &caller_taskset).unwrap_err();
+        assert!(err.contains("do not overlap caller CPU affinity"), "{err}");
+        // Empty grant stays empty.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(Vec::new(), &caller_taskset).unwrap(),
+            Vec::<u32>::new()
+        );
+        // Subset grant inside ceiling is honored directly.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(vec![5, 6], &caller_taskset).unwrap(),
+            vec![5, 6]
+        );
+        // Wider pool grant narrows to the intersection with the caller's mask.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller((0..16).collect(), &caller_taskset).unwrap(),
+            caller_taskset
+        );
+        // Full-host ceiling preserves daemon grant.
+        let host_eff: Vec<u32> = (0..16).collect();
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(vec![14, 15], &host_eff).unwrap(),
+            vec![14, 15]
+        );
     }
 }

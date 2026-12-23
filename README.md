@@ -79,8 +79,8 @@ Run `ration --help` or `ration <subcommand> --help` for all flags.
 
 - **One queue per host.** Shared jobs run in parallel if their CPU, memory, and lock requests fit within the budget; otherwise, they wait in the queue. Jobs that omit `-c` reserve the full CPU budget (`max_cpus`) unless `default_cpus` is set (pass `-c 0` to skip CPU reservation). `--exclusive` jobs wait for all active jobs to finish, hold back new jobs, and run alone at normal priority.
 - **On-demand daemon.** No background service to install: the first job starts the daemon automatically (`ration status` stays read-only), and it exits after a 10-minute idle period. Jobs that crash or get `SIGKILL` still release their slots.
-- **OS priority and pinning.** Shared jobs run at lower priority (`utility` QoS on macOS, `nice` 10 on Linux), whereas `--exclusive` jobs run at normal priority. On Linux, `ration` respects container limits and can pin jobs to a configured `cpu_pool`.
-- **Job environment.** When a job is CPU-capped (via `-c`, `default_cpus`, a lowered `max_cpus` budget, or `cpu_pool`), `ration` sets common thread-count variables (`CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`, etc.). It also exports `RATION_CPUS`, `RATION_MODE`, and `RATION_JOB_ID` (as well as `RATION_MEM_MB` and `RATION_CPU_LIST` when applicable) for tools that take CLI flags instead (e.g. `ration --shell 'pytest -n "$RATION_CPUS"'`).
+- **OS priority.** Shared jobs run at lower priority (`utility` QoS on macOS, `nice` 10 on Linux), while `--exclusive` jobs run at normal priority.
+- **Job environment.** When a job is CPU-capped (via `-c`, `default_cpus`, a lowered `max_cpus` budget, or a subset `cpu_pool`), `ration` sets common thread-count variables (`CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`, etc.). Full-host uncapped jobs leave those variables untouched. `ration` also exports `RATION_CPUS`, `RATION_MODE`, and `RATION_JOB_ID` (as well as `RATION_MEM_MB` and `RATION_CPU_LIST` when applicable) for tools that take CLI flags instead (e.g. `ration --shell 'pytest -n "$RATION_CPUS"'`).
 
 ## Cargo shim
 
@@ -114,7 +114,11 @@ Edit the config at `~/.config/rationd/config.json`. Every field is optional: by 
 }
 ```
 
-`shared_qos` accepts `"auto"` (default), `"background"`, or `"none"`. You can also set `"default_cpus": <n_cpus>` to change the CPU reservation for shared jobs that omit `-c` (defaults to `max_cpus`; set `0` to skip CPU reservation), and `cpu_pool` (e.g. `"cpu_pool": "0-63"`) on Linux to pin jobs to cores within that range. `rationd` automatically keeps each job's cores on the same L3 cache when they fit, spreads separate jobs across caches, and prefers physical cores over SMT/hyperthread siblings. `-H` works with any SSH alias from `~/.ssh/config`; adding entries under `hosts` is only needed for `ration status --all` or custom `ration_bin` / `ssh_args`.
+`shared_qos` accepts `"auto"` (default), `"background"`, or `"none"`. You can also set `"default_cpus": <n_cpus>` to change the CPU reservation for shared jobs that omit `-c` (defaults to `max_cpus`; set `0` to skip CPU reservation).
+
+On Linux, `cpu_pool` keeps all jobs on a fixed set of CPUs, such as `"cpu_pool": "0-63"` (or `RATION_CPU_POOL=0-63`; set it to `none` to override the config). It is unset by default, so the OS can move jobs to whichever cores are idle.
+
+`-H` works with any SSH alias from `~/.ssh/config`; adding entries under `hosts` is only needed for `ration status --all` or custom `ration_bin` / `ssh_args`.
 
 On macOS, runtime files (socket, lock, logs, and history) are stored in `~/.cache/rationd`. On Linux, the socket and lock are kept in `/tmp/rationd-<uid>/`, and logs and history in `~/.local/state/rationd/<hostname>`. Override these paths with `RATION_STATE_DIR` or `RATION_SOCKET`.
 
@@ -132,9 +136,9 @@ Add this snippet to your `AGENTS.md` or `CLAUDE.md`:
 
 ## Caveats
 
-- **Budgets are cooperative.** `ration` only coordinates commands run through it. `--mem` gates whether a job can start without capping its runtime allocations, and CPU limits rely on thread-count environment variables unless you set `cpu_pool` on Linux. On systemd Linux, you can enforce a hard memory cap by wrapping the command in a user cgroup scope: `ration --mem 8G -- systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- <cmd>`.
+- **Budgets are cooperative.** `ration` only coordinates commands run through it. `--mem` gates whether a job can start without capping its runtime allocations, and CPU limits rely on thread-count environment variables. On systemd Linux, you can enforce a hard memory cap by wrapping the command in a user cgroup scope: `ration --mem 8G -- systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- <cmd>`.
 - **Submitted jobs run outside caller sandboxes.** Foreground `ration -- <cmd>` stays in the caller's process tree, while `ration submit` spawns jobs from the daemon. For sandboxed agents, start the daemon in lease-only mode (`ration daemon --lease-only` or `"allow_submit": false` in config) so it refuses to spawn commands. Expose only the socket file to the sandbox, not the state directory holding `admin.token` (which authorizes control commands).
-- **Daemons are per user.** Separate users on the same host don't share a queue. On a shared Linux box, split `max_mem` and assign each user a distinct `cpu_pool` range aligned to socket or L3 cache boundaries, keeping SMT siblings together (check with `lscpu -e=CPU,CORE,SOCKET,CACHE`).
+- **Daemons are per user.** Separate users on the same host don't share a queue. To cooperatively keep users on separate halves of a shared Linux box, split `max_cpus` / `max_mem` and assign each user a distinct `cpu_pool` aligned to socket or L3 cache boundaries, keeping SMT siblings together (check with `lscpu -e=CPU,CORE,SOCKET,CACHE`; note `cpu_pool` sets OS thread affinity rather than a kernel-locked cpuset).
 
 ## License
 

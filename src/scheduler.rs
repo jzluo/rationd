@@ -1,5 +1,5 @@
 use crate::config::{ResolvedQos, default_budget_cpus, format_mem_mb, format_mem_mb_exact};
-use crate::cpuset::{self, CpuPool};
+use crate::cpuset;
 use crate::protocol::{JobId, JobOrigin, JobState, JobSummary, Mode, StatusSnapshot};
 use crate::sys::{HardwareInfo, JobTarget, now_unix_secs};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -96,7 +96,7 @@ pub struct SchedulerConfig {
     pub default_cpus: Option<u32>,
     pub max_mem_mb: Option<u64>,
     pub env_max_mem_mb: Option<u64>,
-    pub cpu_pool: CpuPool,
+    pub cpu_pool: Vec<u32>,
     pub shared_qos: ResolvedQos,
     pub hardware: HardwareInfo,
     pub hostname: String,
@@ -266,7 +266,7 @@ pub struct Scheduler {
     default_cpus: Option<u32>,
     max_mem_mb: Option<u64>,
     env_max_mem_mb: Option<u64>,
-    cpu_pool: CpuPool,
+    cpu_pool: Vec<u32>,
     exclusive_active: Option<JobId>,
     paused: bool,
     shutting_down: bool,
@@ -288,8 +288,10 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(cfg: SchedulerConfig) -> Self {
+    pub fn new(mut cfg: SchedulerConfig) -> Self {
         let now = Instant::now();
+        cfg.cpu_pool.sort_unstable();
+        cfg.cpu_pool.dedup();
         let max_cpus = if !cfg.cpu_pool.is_empty() {
             cfg.max_cpus.clamp(1, cfg.cpu_pool.len() as u32)
         } else {
@@ -1024,15 +1026,7 @@ impl Scheduler {
         let id = waiter.summary.id;
         let effective_cpus = waiter.summary.effective_cpus;
         let explicit_cpu_cap = self.has_explicit_cpu_cap(waiter.summary.mode);
-        let assigned_cpus = if self.cpu_pool.is_empty() {
-            Vec::new()
-        } else if effective_cpus == 0 {
-            // Explicitly unrationed jobs (`-c 0` / `default_cpus: 0`) get the whole pool
-            // without marking CPUs in use.
-            self.cpu_pool.cpus().to_vec()
-        } else {
-            self.cpu_pool.allocate(effective_cpus as usize)
-        };
+        let assigned_cpus = self.cpu_pool.clone();
         waiter.summary.assigned_cpus = assigned_cpus.clone();
 
         for lock in &waiter.summary.locks {
@@ -1215,9 +1209,6 @@ impl Scheduler {
 
             if self.exclusive_active == Some(job_id) {
                 self.exclusive_active = None;
-            }
-            if running.summary.effective_cpus > 0 {
-                self.cpu_pool.release(&running.summary.assigned_cpus);
             }
 
             let final_state = if reason.is_some() {
@@ -1578,7 +1569,7 @@ impl Scheduler {
 
     pub fn snapshot(&self, daemon_pid: u32) -> StatusSnapshot {
         let cpu_pool = if !self.cpu_pool.is_empty() {
-            Some(cpuset::format_cpulist(self.cpu_pool.cpus()))
+            Some(cpuset::format_cpulist(&self.cpu_pool))
         } else {
             None
         };
@@ -1721,7 +1712,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(32768),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Utility,
             hardware: mac_hw(),
             hostname: "mac".into(),
@@ -1867,7 +1858,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -1912,7 +1903,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new((0..8).collect()),
+            cpu_pool: (0..8).collect(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -1964,7 +1955,7 @@ mod tests {
                 default_cpus: None,
                 max_mem_mb: Some(1024),
                 env_max_mem_mb: None,
-                cpu_pool: CpuPool::new(Vec::new()),
+                cpu_pool: Vec::new(),
                 shared_qos: ResolvedQos::Utility,
                 hardware: mac_hw(),
                 hostname: "mac".into(),
@@ -2072,7 +2063,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2137,7 +2128,7 @@ mod tests {
             default_cpus: Some(0),
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2172,7 +2163,7 @@ mod tests {
             default_cpus: Some(8),
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2235,92 +2226,7 @@ mod tests {
     }
 
     #[test]
-    fn unsized_job_uses_whole_cpu_pool_without_releasing_sized_slices() {
-        let mut s = Scheduler::new(SchedulerConfig {
-            initial_next_id: 1,
-            max_cpus: 8,
-            env_max_cpus: None,
-            default_cpus: None,
-            max_mem_mb: Some(262144),
-            env_max_mem_mb: None,
-            cpu_pool: CpuPool::new((0..8).collect()),
-            shared_qos: ResolvedQos::Nice,
-            hardware: linux_256_hw(),
-            hostname: "bigbox".into(),
-            idle_secs: 600,
-            allow_submit: true,
-            disable_auto_exit: false,
-        });
-
-        let (tx1, rx1) = mpsc::sync_channel(1);
-        let (tx2, rx2) = mpsc::sync_channel(1);
-        let (tx3, rx3) = mpsc::sync_channel(1);
-
-        let r1 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(2) }, "sized1"),
-            tx1,
-        );
-        deliver(r1.effects);
-        let slice1 = match rx1.try_recv().unwrap() {
-            GrantEvent::Granted {
-                effective_cpus: 2,
-                assigned_cpus,
-                ..
-            } => assigned_cpus,
-            other => panic!("unexpected grant for sized1: {other:?}"),
-        };
-        assert_eq!(slice1, vec![0, 1]);
-
-        let r2 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(0) }, "unrationed"),
-            tx2,
-        );
-        deliver(r2.effects);
-        assert!(matches!(
-            rx2.try_recv(),
-            Ok(GrantEvent::Granted {
-                effective_cpus: 0,
-                assigned_cpus,
-                ..
-            }) if assigned_cpus == (0..8).collect::<Vec<_>>()
-        ));
-        assert_eq!(s.snapshot(1).used_cpus, 2);
-
-        // Finishing the unrationed `-c 0` job must not release sized1's slice.
-        s.finish(r2.job_id, Some(0), None);
-
-        let r3 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(2) }, "sized2"),
-            tx3,
-        );
-        deliver(r3.effects);
-        let slice3 = match rx3.try_recv().unwrap() {
-            GrantEvent::Granted {
-                effective_cpus: 2,
-                assigned_cpus,
-                ..
-            } => assigned_cpus,
-            other => panic!("unexpected grant for sized2: {other:?}"),
-        };
-        assert_eq!(slice3, vec![2, 3]);
-    }
-
-    #[test]
-    fn shared_and_exclusive_jobs_respect_l3_and_smt_topology() {
-        // 2 LLCs x 4 physical cores x 2 interleaved SMT threads:
-        // LLC 0: (0,1), (2,3), (4,5), (6,7); LLC 8: (8,9), (10,11), (12,13), (14,15).
-        let cpus: Vec<u32> = (0..16).collect();
-        let topo: Vec<cpuset::CpuTopo> = cpus
-            .iter()
-            .map(|&c| cpuset::CpuTopo {
-                cpu: c,
-                llc: (c / 8) * 8,
-                core: c & !1,
-            })
-            .collect();
+    fn cpu_pool_acts_as_pool_fence() {
         let mut s = Scheduler::new(SchedulerConfig {
             initial_next_id: 1,
             max_cpus: 16,
@@ -2328,7 +2234,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::with_topology(cpus, &topo),
+            cpu_pool: (0..16).collect(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2337,35 +2243,24 @@ mod tests {
             disable_auto_exit: false,
         });
 
-        // Exclusive `-c 4` gets 4 distinct physical cores in one LLC, not 2 cores + 2 SMT siblings.
-        let (tx_ex, rx_ex) = mpsc::sync_channel(1);
-        let r_ex = enq(
+        // A `-c 4` job receives the full `0-15` pool mask so the OS scheduler can balance across
+        // it.
+        let (tx_fence, rx_fence) = mpsc::sync_channel(1);
+        let r_fence = enq(
             &mut s,
-            make_spec(Mode::Exclusive { cpus: Some(4) }, "ex"),
-            tx_ex,
+            make_spec(Mode::Shared { cpus: Some(4) }, "fenced"),
+            tx_fence,
         );
-        deliver(r_ex.effects);
+        deliver(r_fence.effects);
         assert!(matches!(
-            rx_ex.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![0, 2, 4, 6]
+            rx_fence.try_recv(),
+            Ok(GrantEvent::Granted {
+                effective_cpus: 4,
+                assigned_cpus,
+                ..
+            }) if assigned_cpus == (0..16).collect::<Vec<_>>()
         ));
-        s.finish(r_ex.job_id, Some(0), None);
-
-        // Shared `-c 1` jobs spread across both LLCs and remain unaffected by exclusive finish.
-        let (tx1, rx1) = mpsc::sync_channel(1);
-        let (tx2, rx2) = mpsc::sync_channel(1);
-        let r1 = enq(&mut s, make_spec(Mode::Shared { cpus: Some(1) }, "s1"), tx1);
-        deliver(r1.effects);
-        let r2 = enq(&mut s, make_spec(Mode::Shared { cpus: Some(1) }, "s2"), tx2);
-        deliver(r2.effects);
-        assert!(matches!(
-            rx1.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![0]
-        ));
-        assert!(matches!(
-            rx2.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![8]
-        ));
+        s.finish(r_fence.job_id, Some(0), None);
     }
 
     #[test]
@@ -2846,7 +2741,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(32 * 1024),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::None,
             hardware: linux_256_hw(),
             hostname: "linux".into(),
