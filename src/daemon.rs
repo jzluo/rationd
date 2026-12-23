@@ -16,6 +16,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -159,6 +160,7 @@ struct ManagedExecSpec {
 struct DaemonState {
     scheduler: Mutex<Scheduler>,
     cpu_pool_ids: Vec<u32>,
+    cpu_quota_default: bool,
     lease_cancel_streams: Mutex<BTreeMap<JobId, UnixStream>>,
     pending_managed: Mutex<BTreeMap<JobId, ManagedExecSpec>>,
     job_done_cv: Condvar,
@@ -318,14 +320,21 @@ impl DaemonState {
                     Some(Path::new(exec.cwd.as_str()))
                 };
                 // If a raw wire `Submit` omitted `env`, build a clean daemon environment without
-                // inherited outer job thread caps.
+                // inherited outer job thread caps or daemon-local `RATION_CPU_QUOTA`.
                 let fallback_env = exec.env.is_none().then(|| {
                     let mut env = runner::collect_process_env();
                     for &var in runner::THREAD_ENV_VARS {
                         env.remove(var);
                     }
+                    env.remove("RATION_CPU_QUOTA");
                     env
                 });
+                let cpu_quota_cpus = runner::compute_cpu_quota_cpus(
+                    grant.effective_cpus,
+                    st_worker.host_total_cpus,
+                    &grant.assigned_cpus,
+                    &[],
+                );
                 let effective_env = exec.env.as_ref().or(fallback_env.as_ref());
                 let spawn_spec = SpawnSpec {
                     job_id: Some(job_id),
@@ -335,6 +344,8 @@ impl DaemonState {
                     explicit_cpu_cap: grant.explicit_cpu_cap,
                     host_total_cpus: st_worker.host_total_cpus,
                     assigned_cpus: &grant.assigned_cpus,
+                    cpu_quota_cpus,
+                    cpu_quota_default: st_worker.cpu_quota_default,
                     mem_mb: exec.mem_mb,
                     qos: grant.qos,
                     env_caps: exec.env_caps,
@@ -344,9 +355,28 @@ impl DaemonState {
                     env: effective_env,
                     set_env: &exec.set_env,
                 };
-                let stderr_preamble = (!preamble.is_empty()).then_some(preamble.as_str());
-                match runner::spawn_managed(&spawn_spec, &out_path, &err_path, stderr_preamble) {
-                    Ok(mut child) => {
+                // Prepare the command (including systemd quota preflight) before the final cancel
+                // check and log creation so a cancel arriving during preflight aborts cleanly.
+                let prepared = runner::prepare_managed(&spawn_spec);
+                let still_startable = {
+                    let sched = st_worker.scheduler.lock().unwrap();
+                    st_worker.is_managed_job_startable(&sched, job_id)
+                };
+                if !still_startable {
+                    st_worker.finish_and_notify(job_id, None, Some("cancelled before start"));
+                    return;
+                }
+                match prepared.and_then(|p| {
+                    if let Some(w) = p.warning() {
+                        preamble.push_str(&format!("[ration] warning: {w}\n"));
+                    }
+                    let stderr_preamble = (!preamble.is_empty()).then_some(preamble.as_str());
+                    runner::spawn_prepared_managed(p, &out_path, &err_path, stderr_preamble)
+                }) {
+                    Ok(runner::SpawnedManaged {
+                        mut child,
+                        systemd_scope_unit,
+                    }) => {
                         let pid = child.id();
                         let start_time = sys::process_start_time(pid);
                         let reg_effects = st_worker.scheduler.lock().unwrap().register_child_pgid(
@@ -378,16 +408,36 @@ impl DaemonState {
                                 Err(e) => Some(e),
                             }
                         };
-                        let code = match child.wait() {
-                            Ok(status) => runner::status_to_code(status),
+                        let (code, stop_scope) = match child.wait() {
+                            Ok(status) => {
+                                let was_signaled = status.signal().is_some();
+                                let was_cancelled = st_worker
+                                    .scheduler
+                                    .lock()
+                                    .unwrap()
+                                    .cancel_reason_for_running(job_id)
+                                    .is_some();
+                                (
+                                    runner::status_to_code(status),
+                                    was_signaled || was_cancelled,
+                                )
+                            }
                             Err(e) => {
                                 let detail = nowait_err.unwrap_or(e);
                                 if let Ok(mut f) = sys::create_private_file(&err_path, true) {
                                     let _ = writeln!(f, "[ration] wait failed: {detail}");
                                 }
-                                1
+                                (1, true)
                             }
                         };
+                        if let Some(unit) = systemd_scope_unit.as_deref() {
+                            sys::finish_systemd_scope_best_effort(
+                                unit,
+                                stop_scope,
+                                effective_env,
+                                &exec.set_env,
+                            );
+                        }
                         if skip_nowait {
                             st_worker
                                 .scheduler
@@ -832,6 +882,7 @@ pub fn run_daemon(
     let state = Arc::new(DaemonState {
         scheduler: Mutex::new(scheduler),
         cpu_pool_ids: cfg.cpu_pool_ids.clone(),
+        cpu_quota_default: cfg.cpu_quota_file,
         lease_cancel_streams: Mutex::new(BTreeMap::new()),
         pending_managed: Mutex::new(BTreeMap::new()),
         job_done_cv: Condvar::new(),

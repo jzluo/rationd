@@ -213,6 +213,7 @@ fn unknown_config_keys_warn_and_keep_valid_settings() {
         .env("RATION_DEFAULT_CPUS", "0")
         .env("RATION_IDLE_SECS", "nope")
         .env("RATION_SHARED_QOS", "bogus")
+        .env("RATION_CPU_QUOTA", "maybe")
         .arg("config")
         .output()
         .unwrap();
@@ -222,11 +223,22 @@ fn unknown_config_keys_warn_and_keep_valid_settings() {
         zcfg["default_cpus"], 0,
         "default_cpus=0 must be preserved: {zcfg}"
     );
+    assert_eq!(
+        zcfg["cpu_quota"],
+        cfg!(target_os = "linux"),
+        "invalid RATION_CPU_QUOTA must fall back to default: {zcfg}"
+    );
+    assert_eq!(
+        zcfg.get("effective_cpu_quota").is_some(),
+        cfg!(target_os = "linux"),
+        "effective_cpu_quota should only be present on Linux: {zcfg}"
+    );
     let zerr = String::from_utf8_lossy(&zero_and_invalid.stderr);
     for expected in [
         "RATION_MAX_CPUS",
         "RATION_IDLE_SECS",
         "RATION_SHARED_QOS",
+        "RATION_CPU_QUOTA",
         "default_cpus=1",
     ] {
         assert!(
@@ -975,15 +987,15 @@ fn spawn_errors_give_shell_hint_without_misdiagnosing_shebangs() {
     );
 
     // An existing executable script with a missing `#!` interpreter must NOT falsely say
-    // `command not found`.
+    // `command not found`. The exit code is 127, or 1 when `systemd-run` executes the script.
     let exec_dir = ExecDir::new("bad-shebang");
     let script = exec_dir.0.join("broken.sh");
     std::fs::write(&script, "#!/nonexistent/interp_xyz\necho hi\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let shebang_fg = env.run(&["-q", "--", script.to_str().unwrap()]);
-    assert_eq!(shebang_fg.status.code(), Some(127));
-    let shebang_err = String::from_utf8_lossy(&shebang_fg.stderr);
+    assert!(!shebang_fg.status.success());
+    let shebang_err = String::from_utf8_lossy(&shebang_fg.stderr).to_lowercase();
     assert!(
         shebang_err.contains("failed to execute") && !shebang_err.contains("command not found"),
         "stderr={shebang_err}"
@@ -1089,12 +1101,18 @@ fn broken_pipe_on_stdout_exits_141_without_panic() {
     };
 
     let env = TestEnv::new("broken-pipe");
-    let id = job_id(&env.run(&[
-        "submit",
-        "--json",
-        "--shell",
-        "printf 'line1\\nline2\\nline3\\n'",
-    ]));
+    let id = job_id(
+        &env.cmd()
+            .env("RATION_CPU_QUOTA", "0")
+            .args([
+                "submit",
+                "--json",
+                "--shell",
+                "printf 'line1\\nline2\\nline3\\n'",
+            ])
+            .output()
+            .unwrap(),
+    );
     assert!(
         env.run(&["wait", &id.to_string(), "--timeout", "10"])
             .status

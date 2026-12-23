@@ -387,7 +387,20 @@ pub fn status_local_no_autostart(
         ));
     }
     match send_local_if_running_with_timeout(cfg, &Request::Status {}, timeout)? {
-        Some(Response::Status(snap)) => Ok(snap),
+        Some(Response::Status(mut snap)) => {
+            // Probe foreground limits from this process and submitted limits from the daemon's
+            // cgroup using the caller's environment.
+            let fg_quota = sys::cpu_quota_status(cfg.cpu_quota, None);
+            let submit_quota = if snap.daemon_pid > 0 && snap.allow_submit {
+                let daemon_quota = sys::cpu_quota_status(cfg.cpu_quota, Some(snap.daemon_pid));
+                (daemon_quota != fg_quota).then_some(daemon_quota).flatten()
+            } else {
+                None
+            };
+            snap.cpu_quota = fg_quota;
+            snap.submit_cpu_quota = submit_quota;
+            Ok(snap)
+        }
         Some(Response::Error { message }) => Err(message),
         Some(_) => Err("unexpected response from daemon".to_string()),
         None => {
@@ -407,6 +420,8 @@ pub fn status_local_no_autostart(
                 max_mem_mb: cfg.max_mem_mb,
                 used_mem_mb: 0,
                 cpu_pool: cfg.cpu_pool_spec.clone(),
+                cpu_quota: sys::cpu_quota_status(cfg.cpu_quota, None),
+                submit_cpu_quota: None,
                 held_locks: Vec::new(),
                 exclusive_active: None,
                 shared_qos: cfg.shared_qos,
@@ -1598,6 +1613,16 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         None => cfg.default_cpus.is_some_and(|d| d > 0),
                     };
                     let assigned_cpus = cfg.cpu_pool_ids.as_slice();
+                    #[cfg(target_os = "linux")]
+                    let fallback_ceiling = sys::detect_allowed_cpus();
+                    #[cfg(not(target_os = "linux"))]
+                    let fallback_ceiling: Vec<u32> = Vec::new();
+                    let cpu_quota_cpus = runner::compute_cpu_quota_cpus(
+                        effective_cpus,
+                        cfg.hardware.total_cpus,
+                        assigned_cpus,
+                        &fallback_ceiling,
+                    );
                     let spec = SpawnSpec {
                         job_id: None,
                         daemon_socket: None,
@@ -1606,6 +1631,8 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         explicit_cpu_cap,
                         host_total_cpus: cfg.hardware.total_cpus,
                         assigned_cpus,
+                        cpu_quota_cpus,
+                        cpu_quota_default: cfg.cpu_quota_file,
                         mem_mb: opts.mem_mb,
                         qos: config::ResolvedQos::None,
                         env_caps: opts.env_caps,
@@ -1615,8 +1642,25 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         env: None,
                         set_env: &opts.set_env,
                     };
+                    let res = runner::prepare_foreground(&spec).and_then(|prepared| {
+                        if !opts.quiet
+                            && let Some(w) = prepared.warning()
+                        {
+                            sys::write_stderr_best_effort(
+                                &format!("[ration] warning: {w}\n"),
+                                None,
+                            );
+                        }
+                        runner::run_prepared_foreground(
+                            prepared,
+                            spec.env,
+                            spec.set_env,
+                            |_, _, _| {},
+                            || {},
+                        )
+                    });
                     return finish_direct(
-                        runner::run_foreground(&spec, |_, _, _| {}, || {}),
+                        res,
                         opts.argv.first().map(String::as_str),
                         opts.shell.is_some(),
                     );
@@ -1743,6 +1787,8 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     // Never widen beyond the caller's kernel-allowed CPU affinity mask.
     #[cfg(target_os = "linux")]
     let caller_ceiling = sys::detect_allowed_cpus();
+    #[cfg(not(target_os = "linux"))]
+    let caller_ceiling: Vec<u32> = Vec::new();
     #[cfg(target_os = "linux")]
     let assigned_cpus = if !assigned_cpus.is_empty() {
         match constrain_assigned_cpus_for_caller(assigned_cpus, &caller_ceiling) {
@@ -1768,10 +1814,17 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         }
     }
 
-    // Re-check cancellation after sampling so a cancel arriving during the sample aborts cleanly.
+    // Check before command preparation so a cancel arriving during sampling skips quota preflight.
     if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
         return Ok(130);
     }
+
+    let cpu_quota_cpus = runner::compute_cpu_quota_cpus(
+        effective_cpus,
+        cfg.hardware.total_cpus,
+        &assigned_cpus,
+        &caller_ceiling,
+    );
 
     let spec = SpawnSpec {
         job_id: Some(job_id),
@@ -1781,6 +1834,8 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         explicit_cpu_cap,
         host_total_cpus: cfg.hardware.total_cpus,
         assigned_cpus: &assigned_cpus,
+        cpu_quota_cpus,
+        cpu_quota_default: cfg.cpu_quota_file,
         mem_mb: opts.mem_mb,
         qos: granted_qos,
         env_caps: opts.env_caps,
@@ -1790,6 +1845,47 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         env: None,
         set_env: &opts.set_env,
     };
+
+    // Prepare command (including systemd quota preflight) before the final cancel check so a
+    // cancel or forced daemon stop arriving during preflight aborts without spawning.
+    let prepared = match runner::prepare_foreground(&spec) {
+        Ok(p) => p,
+        Err(e) => {
+            if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+                return Ok(130);
+            }
+            if write_request(
+                &mut stream,
+                &Request::Release {
+                    exit_code: Some(127),
+                },
+            )
+            .is_err()
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            eprintln!(
+                "[ration] error: {}",
+                runner::format_spawn_error(
+                    opts.argv.first().map(String::as_str),
+                    opts.shell.is_some(),
+                    &e,
+                )
+            );
+            return Ok(127);
+        }
+    };
+    if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+        return Ok(130);
+    }
+    if !opts.quiet
+        && let Some(w) = prepared.warning()
+    {
+        sys::write_stderr_best_effort(
+            &format!("[ration] warning: {w}\n"),
+            Some(stream.as_raw_fd()),
+        );
+    }
 
     #[derive(Default)]
     struct LeaseWatchState {
@@ -1858,8 +1954,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
             st = cv.wait(st).unwrap();
         }
     };
-    let run_res = runner::run_foreground(
-        &spec,
+    let run_res = runner::run_prepared_foreground(
+        prepared,
+        spec.env,
+        spec.set_env,
         |child_pid, child_start_time, child_sid| {
             {
                 let (lock, cv) = &*watch_state;

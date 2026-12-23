@@ -215,7 +215,13 @@ fn follow_stops_with_141_when_stdout_closes() {
         "i=0; while [ $i -lt 60 ]; do echo line-$i; i=$((i+1)); sleep 0.1; done",
         "echo line-0; sleep 30",
     ] {
-        let id = job_id(&env.run(&["submit", "-c", "1", "--json", "--shell", script]));
+        let id = job_id(
+            &env.cmd()
+                .env("RATION_CPU_QUOTA", "0")
+                .args(["submit", "-c", "1", "--json", "--shell", script])
+                .output()
+                .unwrap(),
+        );
 
         let mut follow = env
             .cmd()

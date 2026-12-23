@@ -86,6 +86,7 @@ struct ConfigFile {
     default_cpus: Option<u32>,
     max_mem: Option<String>,
     cpu_pool: Option<String>,
+    cpu_quota: Option<bool>,
     shared_qos: Option<SharedQos>,
     idle_secs: Option<u64>,
     allow_submit: Option<bool>,
@@ -112,6 +113,15 @@ pub struct EffectiveConfig {
     pub env_max_mem_mb: Option<u64>,
     #[serde(rename = "cpu_pool", skip_serializing_if = "Option::is_none")]
     pub cpu_pool_spec: Option<String>,
+    /// Resolved `cpu_quota` setting (false off Linux).
+    pub cpu_quota: bool,
+    /// Config-file `cpu_quota` default (ignoring `RATION_CPU_QUOTA`), used when a job does not
+    /// set `RATION_CPU_QUOTA`.
+    #[serde(skip)]
+    pub cpu_quota_file: bool,
+    /// Populated by `ration config` on Linux with the cgroup v2 CPU limit status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_cpu_quota: Option<String>,
     #[serde(skip)]
     pub cpu_pool_ids: Vec<u32>,
     #[serde(rename = "shared_qos")]
@@ -159,6 +169,17 @@ impl EffectiveConfig {
             &present_cpus,
             &mut config_errors,
         );
+
+        let env_cpu_quota =
+            env_non_empty("RATION_CPU_QUOTA").and_then(|raw| match parse_bool(&raw) {
+                Some(b) => Some(b),
+                None => {
+                    eprintln!("[ration] warning: invalid RATION_CPU_QUOTA '{raw}' (ignoring)");
+                    None
+                }
+            });
+        let cpu_quota_file = file_cfg.cpu_quota.unwrap_or(true);
+        let cpu_quota = cfg!(target_os = "linux") && env_cpu_quota.unwrap_or(cpu_quota_file);
 
         let max_cpus = default_budget_cpus(&hw, cpu_pool_ids.len(), explicit_max_cpus);
 
@@ -263,6 +284,9 @@ impl EffectiveConfig {
             max_mem_mb,
             env_max_mem_mb,
             cpu_pool_spec,
+            cpu_quota,
+            cpu_quota_file,
+            effective_cpu_quota: None,
             cpu_pool_ids,
             shared_qos_setting,
             shared_qos,
@@ -741,12 +765,29 @@ pub(crate) fn env_duration_secs(name: &str) -> Option<u64> {
     }
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
-    match raw.to_ascii_lowercase().as_str() {
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Resolve whether Linux CPU limits are enabled for a job: `RATION_CPU_QUOTA` from `--env`, then
+/// from the job's environment, then `config_default`.
+pub(crate) fn resolve_cpu_quota_enabled(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    config_default: bool,
+) -> bool {
+    const KEY: &str = "RATION_CPU_QUOTA";
+    let raw = set_env.get(KEY).cloned().or_else(|| match env {
+        Some(env) => env.get(KEY).cloned(),
+        None => std::env::var(KEY).ok(),
+    });
+    raw.as_deref()
+        .and_then(parse_bool)
+        .unwrap_or(config_default)
 }
 
 pub(crate) fn env_is_truthy(name: &str) -> bool {

@@ -229,6 +229,13 @@ pub struct StatusSnapshot {
     pub used_mem_mb: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_pool: Option<String>,
+    /// Linux cgroup v2 CPU limit status for foreground jobs; omitted off Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_quota: Option<String>,
+    /// Linux cgroup v2 CPU limit status for submitted jobs when the daemon is running with
+    /// submission enabled and its status differs from `cpu_quota`; omitted otherwise and off Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_cpu_quota: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_locks: Vec<(String, JobId)>,
     pub exclusive_active: Option<JobId>,

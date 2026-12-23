@@ -1009,15 +1009,15 @@ fn default_budget_uses_all_resources_and_exclusive_respects_budget() {
 }
 
 #[test]
-fn help_documents_cpu_pool() {
+fn help_documents_cpu_pool_and_quota() {
     let env = TestEnv::new("cpu-pool-help");
 
     let help = env.run(&["--help"]);
     assert!(help.status.success());
     let help_txt = String::from_utf8_lossy(&help.stdout);
     assert!(
-        help_txt.contains("RATION_CPU_POOL"),
-        "help missing cpu_pool docs: {help_txt}"
+        help_txt.contains("RATION_CPU_POOL") && help_txt.contains("RATION_CPU_QUOTA"),
+        "help missing cpu_pool/quota docs: {help_txt}"
     );
 }
 
@@ -1322,4 +1322,1213 @@ fn linux_cpu_pool_opt_in_fence_taskset_and_fail_closed() {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn require_linux_user_scope_quota(
+    name: &str,
+) -> Option<(TestEnv, std::collections::BTreeSet<u32>)> {
+    let probe = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "-q",
+            "-p",
+            "CPUQuota=200%",
+            "--",
+            "true",
+        ])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping {name}: systemd-run --user --scope unavailable");
+        return None;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let linger = Command::new("loginctl")
+        .args([
+            "show-user",
+            &uid.to_string(),
+            "--property=Linger",
+            "--value",
+        ])
+        .output();
+    if !linger.is_ok_and(|o| o.stdout.trim_ascii() == b"yes") {
+        eprintln!("skipping {name}: lingering is off");
+        return None;
+    }
+
+    let env = TestEnv::new(name);
+    let cfg: Value = serde_json::from_slice(
+        &env.cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .arg("config")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let allowed_spec = cfg["hardware"]["allowed_cpus_list"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let host_cpus = cfg["hardware"]["total_cpus"].as_u64().unwrap_or(1);
+    if host_cpus < 6 || allowed_spec.is_empty() {
+        eprintln!("skipping {name}: need >= 6 allowed CPUs (got {host_cpus})");
+        return None;
+    }
+    let host_allowed = parse_cpu_set(&allowed_spec);
+
+    // Skip only when the test process itself is outside `user.slice/user-<uid>.slice/` or already
+    // sits under an explicit cgroup limit, rather than probing `ration -c 2` (which would mask
+    // wrapping regressions).
+    let self_cg_rel = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(|r| r.trim().to_string()))
+        })
+        .unwrap_or_default();
+    let expected_prefix = format!("/user.slice/user-{uid}.slice/");
+    if !self_cg_rel.starts_with(&expected_prefix) {
+        eprintln!("skipping {name}: process outside user systemd slice ({self_cg_rel})");
+        return None;
+    }
+    let self_cg_dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{self_cg_rel}"));
+    let self_cpu_max = std::fs::read_to_string(self_cg_dir.join("cpu.max")).unwrap_or_default();
+    if self_cpu_max
+        .split_whitespace()
+        .next()
+        .is_some_and(|q| q.parse::<u64>().is_ok())
+    {
+        eprintln!("skipping {name}: enclosing cgroup sets cpu.max ({self_cg_rel})");
+        return None;
+    }
+    for file in ["memory.max", "memory.high"] {
+        if let Ok(raw) = std::fs::read_to_string(self_cg_dir.join(file))
+            && raw.trim().parse::<u64>().is_ok()
+        {
+            eprintln!("skipping {name}: enclosing cgroup sets {file} ({self_cg_rel})");
+            return None;
+        }
+    }
+    if std::fs::read_to_string(self_cg_dir.join("cpuset.cpus"))
+        .is_ok_and(|raw| !raw.trim().is_empty())
+    {
+        eprintln!("skipping {name}: enclosing cgroup sets cpuset.cpus ({self_cg_rel})");
+        return None;
+    }
+
+    Some((env, host_allowed))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cgroup_cpu_quota_caps_burn_without_core_pinning() {
+    let Some((env, host_allowed)) = require_linux_user_scope_quota("linux-cpu-quota") else {
+        return;
+    };
+
+    // Check that `ration config` reports `enforced` when wrapping is available, and `off` when
+    // opted out.
+    let cfg_quota: Value = serde_json::from_slice(
+        &env.cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_QUOTA")
+            .arg("config")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(cfg_quota["cpu_quota"], true, "cfg={cfg_quota}");
+    assert_eq!(
+        cfg_quota["effective_cpu_quota"].as_str(),
+        Some("enforced"),
+        "expected enforced cpu_quota in ration config: {cfg_quota}"
+    );
+    let cfg_optout: Value = serde_json::from_slice(
+        &env.cmd()
+            .env("RATION_CPU_QUOTA", "0")
+            .arg("config")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(cfg_optout["cpu_quota"], false, "cfg={cfg_optout}");
+    assert_eq!(
+        cfg_optout["effective_cpu_quota"].as_str(),
+        Some("off"),
+        "expected off cpu_quota in ration config: {cfg_optout}"
+    );
+
+    // Literal `$HOME` in command arguments must NOT be expanded by systemd 258+'s `--scope`
+    // `--expand-environment` default (`--expand-environment=no` is passed on systemd >= 254).
+    let dollar_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .args(["-c", "2", "-q", "--", "/usr/bin/printf", "%s", "$HOME"])
+        .output()
+        .unwrap();
+    assert!(
+        dollar_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dollar_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dollar_out.stdout),
+        "$HOME",
+        "systemd-run must not expand literal $HOME in command arguments"
+    );
+
+    // Online `ration status --json` reflects the caller's `RATION_CPU_QUOTA` env rather
+    // than the running daemon's startup env (daemon is now running with active `enforced`).
+    let status_on: Value = serde_json::from_slice(
+        &env.cmd()
+            .env_remove("RATION_CPU_QUOTA")
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(status_on["cpu_quota"].as_str(), Some("enforced"));
+    assert!(
+        status_on.get("submit_cpu_quota").is_none(),
+        "matching submit quota should be omitted: {status_on}"
+    );
+
+    let status_optout: Value = serde_json::from_slice(
+        &env.cmd()
+            .env("RATION_CPU_QUOTA", "0")
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        status_optout["daemon_pid"].as_u64().unwrap_or(0) > 0,
+        "expected online daemon for status opt-out check: {status_optout}"
+    );
+    assert_eq!(
+        status_optout["cpu_quota"].as_str(),
+        Some("off"),
+        "online ration status must reflect caller's RATION_CPU_QUOTA=0: {status_optout}"
+    );
+    assert!(
+        status_optout.get("submit_cpu_quota").is_none(),
+        "off submit quota matches foreground and should be omitted: {status_optout}"
+    );
+
+    // A literal `$` introduced only in the resolved executable pathname (via `--cwd`) must also
+    // pass `--expand-environment=no` so systemd 258+ executes the exact script without expansion.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dollar_exec = ExecDir::new("quota-dollar-cwd");
+        let dollar_sub = dollar_exec.0.join("dir-$HOME");
+        std::fs::create_dir_all(&dollar_sub).unwrap();
+        let script = dollar_sub.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho DOLLAR_CWD_OK\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dollar_cwd_out = env
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_QUOTA")
+            .args([
+                "-c",
+                "2",
+                "-q",
+                "--cwd",
+                dollar_sub.to_str().unwrap(),
+                "--",
+                "./run.sh",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            dollar_cwd_out.status.success(),
+            "script under `$`-named cwd failed: stderr={}",
+            String::from_utf8_lossy(&dollar_cwd_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&dollar_cwd_out.stdout).trim(),
+            "DOLLAR_CWD_OK"
+        );
+    }
+
+    // Check `cpu.max` + actual CPU time burned by 6 parallel Python workers for 0.7s under `-c 2`.
+    let py_burn = r#"
+import os, time
+cg_rel = ""
+for line in open("/proc/self/cgroup"):
+    if line.startswith("0::"):
+        cg_rel = line.split("::", 1)[1].strip().lstrip("/")
+        break
+cpu_max = open(f"/sys/fs/cgroup/{cg_rel}/cpu.max").read().strip() if cg_rel else "none"
+allowed = ""
+for line in open("/proc/self/status"):
+    if line.startswith("Cpus_allowed_list:"):
+        allowed = line.split(":", 1)[1].strip()
+        break
+def read_usage_us():
+    for line in open(f"/sys/fs/cgroup/{cg_rel}/cpu.stat"):
+        if line.startswith("usage_usec "):
+            return int(line.split()[1])
+    return 0
+u0 = read_usage_us()
+t0 = time.monotonic()
+pids = []
+for _ in range(6):
+    p = os.fork()
+    if p == 0:
+        end = t0 + 0.7
+        x = 1
+        while time.monotonic() < end:
+            for _ in range(20000):
+                x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        os._exit(0)
+    pids.append(p)
+for p in pids:
+    os.waitpid(p, 0)
+wall = time.monotonic() - t0
+cpu_s = (read_usage_us() - u0) / 1e6
+print(f"{cpu_max}|{allowed}|{cpu_s:.3f}|{wall:.3f}")
+"#;
+
+    let fg_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .args(["-c", "2", "-q", "--", "python3", "-c", py_burn])
+        .output()
+        .unwrap();
+    assert!(
+        fg_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&fg_out.stderr)
+    );
+    let fg_line = String::from_utf8_lossy(&fg_out.stdout);
+    let parts: Vec<&str> = fg_line.trim().split('|').collect();
+    assert_eq!(parts.len(), 4, "fg_line={fg_line:?}");
+    assert_eq!(
+        parts[0], "200000 100000",
+        "expected 2-CPU cgroup v2 cpu.max cap, got {fg_line:?}"
+    );
+    assert_eq!(
+        parse_cpu_set(parts[1]),
+        host_allowed,
+        "cgroup CPUQuota must not statically pin cores: {fg_line:?}"
+    );
+    let cpu_s: f64 = parts[2].parse().unwrap();
+    let wall: f64 = parts[3].parse().unwrap();
+    assert!(
+        cpu_s <= wall * 2.5 + 0.35,
+        "6 workers burned {cpu_s:.3}s in {wall:.3}s wall under -c 2 CPUQuota (expected ~2x wall)"
+    );
+
+    // Managed `submit -c 2` also gets `cpu.max = 200000 100000`.
+    let sub_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .args([
+            "submit",
+            "-c",
+            "2",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); cat \"/sys/fs/cgroup/$cg/cpu.max\"",
+        ])
+        .output()
+        .unwrap();
+    let sub_id = job_id(&sub_out);
+    let w = env.run(&["wait", &sub_id.to_string(), "--timeout", "10"]);
+    assert!(w.status.success());
+    assert_eq!(String::from_utf8_lossy(&w.stdout).trim(), "200000 100000");
+
+    // Opt-out via `RATION_CPU_QUOTA=0` and unrationed `-c 0` skip `cpu.max`.
+    for (extra_env, cpus_flag) in [(Some("0"), "2"), (None, "0")] {
+        let mut cmd = env.cmd();
+        cmd.env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL");
+        if let Some(v) = extra_env {
+            cmd.env("RATION_CPU_QUOTA", v);
+        } else {
+            cmd.env_remove("RATION_CPU_QUOTA");
+        }
+        let out = cmd
+            .args([
+                "-c",
+                cpus_flag,
+                "-q",
+                "--",
+                "/bin/sh",
+                "-c",
+                "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); cat \"/sys/fs/cgroup/$cg/cpu.max\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("max "),
+            "expected uncapped cpu.max for env={extra_env:?} -c {cpus_flag}, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Missing executable under `-c 2` still exits 127 (not systemd-run's exit 1).
+    let missing = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .args(["-c", "2", "--", "definitely-nonexistent-ration-bin-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing.status.code(),
+        Some(127),
+        "stderr={}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Relative `PATH` under `--cwd` runs the resolved local binary (not system `/usr/bin/echo`).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let work = ExecDir::new("quota-path");
+        let bin_dir = work.0.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let local_echo = bin_dir.join("echo");
+        std::fs::write(&local_echo, "#!/bin/sh\necho LOCAL_ECHO\n").unwrap();
+        std::fs::set_permissions(&local_echo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rel_path_out = env
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_QUOTA")
+            .args([
+                "-c",
+                "2",
+                "-q",
+                "--cwd",
+                work.0.to_str().unwrap(),
+                "-e",
+                "PATH=bin:/usr/bin:/bin",
+                "--",
+                "echo",
+                "SYSTEM",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rel_path_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&rel_path_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&rel_path_out.stdout).trim(),
+            "LOCAL_ECHO"
+        );
+    }
+
+    // Explicit `--unit=ration-...` avoids systemd 256+ unit-name collision when a job execs
+    // into its own `systemd-run --user --scope` in the same PID.
+    let nested_scope = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .args([
+            "-c",
+            "2",
+            "-q",
+            "--shell",
+            "systemd-run --user --scope -q -p MemoryMax=1G -- echo NESTED_SCOPE_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nested_scope.status.success(),
+        "nested systemd-run --scope failed: stderr={}",
+        String::from_utf8_lossy(&nested_scope.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&nested_scope.stdout).trim(),
+        "NESTED_SCOPE_OK"
+    );
+
+    // Overridden `XDG_RUNTIME_DIR` lacking `systemd/private` (including empty `""`,
+    // whitespace-padded, or relative values) falls back even when `DBUS_SESSION_BUS_ADDRESS`
+    // is still inherited from the login session.
+    let stale_xdg = env.dir.join("stale-xdg");
+    std::fs::create_dir_all(&stale_xdg).unwrap();
+    std::fs::write(stale_xdg.join("bus"), b"").unwrap();
+    let padded_xdg = format!(" {} ", std::env::var("XDG_RUNTIME_DIR").unwrap_or_default());
+    for (xdg_val, remove_dbus) in [
+        (stale_xdg.to_string_lossy().into_owned(), true),
+        (stale_xdg.to_string_lossy().into_owned(), false),
+        (String::new(), false),
+        (padded_xdg, false),
+        ("relative/xdg".to_string(), false),
+    ] {
+        let mut stale_cmd = env.cmd();
+        stale_cmd
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_QUOTA")
+            .env("XDG_RUNTIME_DIR", &xdg_val);
+        if remove_dbus {
+            stale_cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
+        let stale_bus_out = stale_cmd
+            .args(["-c", "2", "-q", "--", "echo", "STALE_BUS_OK"])
+            .output()
+            .unwrap();
+        assert!(
+            stale_bus_out.status.success(),
+            "bad XDG_RUNTIME_DIR={xdg_val:?} (remove_dbus={remove_dbus}) must fall back cleanly: stderr={}",
+            String::from_utf8_lossy(&stale_bus_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&stale_bus_out.stdout).trim(),
+            "STALE_BUS_OK"
+        );
+    }
+
+    // An unconstrained `systemd-run --user --scope` still wraps in `CPUQuota`.
+    let default_scope_out = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "-q",
+            "--",
+            env.bin.to_str().unwrap(),
+            "-c",
+            "2",
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); cat \"/sys/fs/cgroup/$cg/cpu.max\"",
+        ])
+        .env("RATION_STATE_DIR", &env.dir)
+        .env("RATION_SOCKET", &env.sock)
+        .env("RATION_CONFIG", env.dir.join("config.json"))
+        .env("RATION_SHARED_QOS", "none")
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .output()
+        .unwrap();
+    assert!(
+        default_scope_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&default_scope_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&default_scope_out.stdout).trim(),
+        "200000 100000",
+        "ration -c 2 inside an unconstrained user scope should still enforce CPUQuota"
+    );
+
+    // Submitted job with `env -u PATH` must resolve via POSIX `/usr/bin:/bin`, NOT the daemon's PATH.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let decoy_env = TestEnv::new("quota-unset-path");
+        let decoy_bin = ExecDir::new("quota-decoy-bin");
+        let decoy_true = decoy_bin.0.join("true");
+        std::fs::write(&decoy_true, "#!/bin/sh\necho DAEMON_DECOY\n").unwrap();
+        std::fs::set_permissions(&decoy_true, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        let daemon_path = format!("{}:{orig_path}", decoy_bin.0.display());
+        // Start daemon with decoy bin first in daemon's PATH.
+        assert!(
+            decoy_env
+                .cmd()
+                .env("PATH", &daemon_path)
+                .env_remove("RATION_MAX_CPUS")
+                .env_remove("RATION_CPU_POOL")
+                .args(["-q", "--", "/bin/true"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let sub_no_path = decoy_env
+            .cmd()
+            .env_remove("PATH")
+            .env_remove("RATION_MAX_CPUS")
+            .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_QUOTA")
+            .args(["submit", "-c", "2", "--json", "--", "true"])
+            .output()
+            .unwrap();
+        let sid = job_id(&sub_no_path);
+        let w = decoy_env.run(&["wait", &sid.to_string(), "--timeout", "10"]);
+        assert!(w.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&w.stdout).trim(),
+            "",
+            "env -u PATH submit executed daemon's decoy PATH binary instead of POSIX /usr/bin:/bin"
+        );
+    }
+
+    // Enclosing scope with `MemoryMax=8G` (`memory.max`) is never escaped into `app.slice`.
+    let mem_out = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "-q",
+            "-p",
+            "MemoryMax=8G",
+            "--",
+            env.bin.to_str().unwrap(),
+            "-c",
+            "2",
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); cat \"/sys/fs/cgroup/$cg/memory.max\"",
+        ])
+        .env("RATION_STATE_DIR", &env.dir)
+        .env("RATION_SOCKET", &env.sock)
+        .env("RATION_CONFIG", env.dir.join("config.json"))
+        .env("RATION_SHARED_QOS", "none")
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .output()
+        .unwrap();
+    assert!(
+        mem_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&mem_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&mem_out.stdout).trim(),
+        "8589934592",
+        "ration -c 2 escaped enclosing MemoryMax=8G scope"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_sets_cpu_weight_for_shared_and_not_exclusive() {
+    let Some((env, _)) = require_linux_user_scope_quota("linux-cpu-weight") else {
+        return;
+    };
+    let probe = "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); printf '%s|%s\\n' \"$(cat \"/sys/fs/cgroup/$cg/cpu.max\")\" \"$(cat \"/sys/fs/cgroup/$cg/cpu.weight\")\"";
+
+    let shared = env
+        .cmd()
+        .env("RATION_SHARED_QOS", "auto")
+        .env_remove("RATION_MAX_CPUS")
+        .args(["-c", "2", "-q", "--", "/bin/sh", "-c", probe])
+        .output()
+        .unwrap();
+    assert!(
+        shared.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&shared.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&shared.stdout).trim(),
+        "200000 100000|11",
+        "shared -c 2 job should set CPUWeight=11"
+    );
+
+    let excl = env
+        .cmd()
+        .env("RATION_SHARED_QOS", "auto")
+        .env_remove("RATION_MAX_CPUS")
+        .args(["--exclusive", "-c", "2", "-q", "--", "/bin/sh", "-c", probe])
+        .output()
+        .unwrap();
+    assert!(
+        excl.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&excl.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&excl.stdout).trim(),
+        "200000 100000|100",
+        "exclusive -c 2 job should keep default CPUWeight=100"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_lifts_cap_for_setsid_survivor_after_exit() {
+    struct KillPidGuard(Option<libc::pid_t>);
+    impl Drop for KillPidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let Some((env, _)) = require_linux_user_scope_quota("linux-lift-cap") else {
+        return;
+    };
+    let py_survivor = r#"
+import subprocess, sys
+pid_file, cg_file = sys.argv[1], sys.argv[2]
+cg_rel = ""
+for line in open("/proc/self/cgroup"):
+    if line.startswith("0::"):
+        cg_rel = line.split("::", 1)[1].strip().lstrip("/")
+        break
+cpu_max = open(f"/sys/fs/cgroup/{cg_rel}/cpu.max").read().strip()
+p = subprocess.Popen(
+    ["/bin/sleep", "60"],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+)
+open(pid_file, "w").write(str(p.pid))
+open(cg_file, "w").write(cg_rel)
+print(cpu_max)
+"#;
+
+    // Foreground run
+    {
+        let pid_file = env.dir.join("fg-survivor.pid");
+        let cg_file = env.dir.join("fg-survivor.cg");
+        let out = env
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .args([
+                "-c",
+                "2",
+                "-q",
+                "--",
+                "python3",
+                "-c",
+                py_survivor,
+                pid_file.to_str().unwrap(),
+                cg_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = KillPidGuard(Some(pid));
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "200000 100000");
+        assert!(is_pid_live(pid), "setsid survivor should still be running");
+        let cg_rel = std::fs::read_to_string(&cg_file).unwrap();
+        let after =
+            std::fs::read_to_string(format!("/sys/fs/cgroup/{}/cpu.max", cg_rel.trim())).unwrap();
+        assert_eq!(
+            after.trim(),
+            "max 100000",
+            "foreground scope cap should be lifted after exit"
+        );
+    }
+
+    // Managed submit
+    {
+        let pid_file = env.dir.join("sub-survivor.pid");
+        let cg_file = env.dir.join("sub-survivor.cg");
+        let sub = env
+            .cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .args([
+                "submit",
+                "-c",
+                "2",
+                "--json",
+                "--",
+                "python3",
+                "-c",
+                py_survivor,
+                pid_file.to_str().unwrap(),
+                cg_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let sid = job_id(&sub);
+        let wait = env.run(&["wait", &sid.to_string(), "--timeout", "10"]);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = KillPidGuard(Some(pid));
+        assert!(
+            wait.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&wait.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&wait.stdout).trim(),
+            "200000 100000"
+        );
+        assert!(is_pid_live(pid), "setsid survivor should still be running");
+        let cg_rel = std::fs::read_to_string(&cg_file).unwrap();
+        let after =
+            std::fs::read_to_string(format!("/sys/fs/cgroup/{}/cpu.max", cg_rel.trim())).unwrap();
+        assert_eq!(
+            after.trim(),
+            "max 100000",
+            "submitted scope cap should be lifted after exit"
+        );
+    }
+}
+
+/// A limited job runs in the user's systemd service, which stops at logout unless the user
+/// lingers, so jobs must stay out of it when lingering is off.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_not_applied_when_lingering_is_off() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((env, _)) = require_linux_user_scope_quota("linux-linger") else {
+        return;
+    };
+
+    // Replace `loginctl` inside a private mount namespace, leaving the user's setting alone.
+    let fake = env.dir.join("loginctl");
+    std::fs::write(&fake, "#!/bin/sh\necho no\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let without_linger = |args: &[&str]| {
+        env.cmd_for("unshare")
+            .args(["-U", "--map-current-user", "--keep-caps", "-m", "sh", "-c"])
+            .arg("mount --bind \"$0\" /usr/bin/loginctl && exec \"$@\"")
+            .arg(&fake)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    if !without_linger(&["true"]).status.success() {
+        eprintln!("skipping linux-linger: user namespaces unavailable");
+        return;
+    }
+    let bin = env.bin.to_str().unwrap();
+    let warning = "2-CPU limit is not enforced (lingering is off; run loginctl enable-linger)";
+
+    let fg = without_linger(&[bin, "-c", "2", "--", "cat", "/proc/self/cgroup"]);
+    let fg_err = String::from_utf8_lossy(&fg.stderr);
+    assert!(fg.status.success(), "stderr={fg_err}");
+    assert!(fg_err.contains(warning), "stderr={fg_err}");
+    let fg_cgroup = String::from_utf8_lossy(&fg.stdout);
+    assert!(!fg_cgroup.contains("ration-"), "cgroup={fg_cgroup}");
+
+    // The first job started the daemon in the same namespace, so submitted jobs see it too.
+    let id = job_id(&env.run(&[
+        "submit",
+        "-c",
+        "2",
+        "--json",
+        "--",
+        "cat",
+        "/proc/self/cgroup",
+    ]));
+    let id = id.to_string();
+    assert!(env.run(&["wait", &id, "--timeout", "10"]).status.success());
+    let logs = env.run(&["logs", &id]);
+    let log_err = String::from_utf8_lossy(&logs.stderr);
+    assert!(log_err.contains(warning), "stderr={log_err}");
+    let sub_cgroup = String::from_utf8_lossy(&logs.stdout);
+    assert!(!sub_cgroup.contains("ration-"), "cgroup={sub_cgroup}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_warns_inside_limited_scope_and_quiet_silences() {
+    let Some((env, _)) = require_linux_user_scope_quota("linux-quota-warn") else {
+        return;
+    };
+
+    let run_in_limited_scope = |extra_args: &[&str], bad_sock: Option<&std::path::Path>| {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "-q",
+            "-p",
+            "MemoryMax=8G",
+            "--",
+            env.bin.to_str().unwrap(),
+        ])
+        .args(extra_args)
+        .env("RATION_STATE_DIR", &env.dir)
+        .env("RATION_SOCKET", bad_sock.unwrap_or(&env.sock))
+        .env("RATION_CONFIG", env.dir.join("config.json"))
+        .env("RATION_SHARED_QOS", "none")
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA");
+        cmd.output().unwrap()
+    };
+
+    let warned = run_in_limited_scope(&["-c", "2", "--", "echo", "WARN_OK"], None);
+    assert!(
+        warned.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&warned.stdout).trim(), "WARN_OK");
+    let warn_err = String::from_utf8_lossy(&warned.stderr);
+    assert!(
+        warn_err.contains(
+            "[ration] warning: 2-CPU limit is not enforced (enclosing cgroup sets limits)"
+        ),
+        "expected quota warning in stderr={warn_err:?}"
+    );
+
+    let quiet = run_in_limited_scope(&["-c", "2", "-q", "--", "echo", "QUIET_OK"], None);
+    assert!(
+        quiet.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&quiet.stdout).trim(), "QUIET_OK");
+    assert_eq!(String::from_utf8_lossy(&quiet.stderr), "");
+
+    // Daemon-unavailable fallback path also warns when a cap cannot be applied.
+    let bad_sock = env.dir.join("a".repeat(120)).join("rationd.sock");
+    let fallback = run_in_limited_scope(&["-c", "2", "--", "echo", "FALLBACK_OK"], Some(&bad_sock));
+    assert!(
+        fallback.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fallback.stdout).trim(),
+        "FALLBACK_OK"
+    );
+    let fb_err = String::from_utf8_lossy(&fallback.stderr);
+    assert!(
+        fb_err.contains(
+            "[ration] warning: 2-CPU limit is not enforced (enclosing cgroup sets limits)"
+        ),
+        "fallback path should warn too: stderr={fb_err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_status_and_submit_reflect_limited_daemon_scope() {
+    let Some((env, _)) = require_linux_user_scope_quota("linux-daemon-scope") else {
+        return;
+    };
+
+    // Start the daemon from inside a limited scope so the daemon inherits MemoryMax=8G.
+    let start = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "-q",
+            "-p",
+            "MemoryMax=8G",
+            "--",
+            env.bin.to_str().unwrap(),
+            "-c",
+            "2",
+            "-q",
+            "--",
+            "true",
+        ])
+        .env("RATION_STATE_DIR", &env.dir)
+        .env("RATION_SOCKET", &env.sock)
+        .env("RATION_CONFIG", env.dir.join("config.json"))
+        .env("RATION_SHARED_QOS", "none")
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_POOL")
+        .env_remove("RATION_CPU_QUOTA")
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let st_json_out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_json_out.status.success());
+    let snap: Value = serde_json::from_slice(&st_json_out.stdout).unwrap();
+    assert!(snap["daemon_pid"].as_u64().unwrap_or(0) > 0, "snap={snap}");
+    assert_eq!(snap["cpu_quota"].as_str(), Some("enforced"), "snap={snap}");
+    assert_eq!(
+        snap["submit_cpu_quota"].as_str(),
+        Some("not enforced (enclosing cgroup sets limits)"),
+        "snap={snap}"
+    );
+
+    let st_human = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_human.status.success());
+    let st_txt = String::from_utf8_lossy(&st_human.stdout);
+    assert!(
+        st_txt.contains(
+            "CPU limits enforced; submitted jobs not enforced (enclosing cgroup sets limits)"
+        ),
+        "human status missing split CPU limits text:\n{st_txt}"
+    );
+
+    let sub = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .args(["submit", "-c", "2", "--json", "--", "echo", "SUB_OK"])
+        .output()
+        .unwrap();
+    let sid = job_id(&sub);
+    let wait = env.run(&["wait", &sid.to_string(), "--timeout", "10"]);
+    assert!(wait.status.success());
+    assert_eq!(String::from_utf8_lossy(&wait.stdout).trim(), "SUB_OK");
+    let wait_err = String::from_utf8_lossy(&wait.stderr);
+    assert!(
+        wait_err.contains(
+            "[ration] warning: 2-CPU limit is not enforced (enclosing cgroup sets limits)"
+        ),
+        "submitted job stderr should log quota warning: {wait_err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_config_precedence_and_daemon_env_isolation() {
+    let Some((env, _)) = require_linux_user_scope_quota("linux-quota-cfg") else {
+        return;
+    };
+    let read_cpu_max = "cg=$(awk -F:: '/^0::/{sub(/^\\//, \"\", $2); print $2}' /proc/self/cgroup); cat \"/sys/fs/cgroup/$cg/cpu.max\"";
+
+    std::fs::write(env.dir.join("config.json"), r#"{"cpu_quota": false}"#).unwrap();
+
+    let cfg: Value = serde_json::from_slice(
+        &env.cmd()
+            .env_remove("RATION_MAX_CPUS")
+            .arg("config")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(cfg["cpu_quota"], false, "cfg={cfg}");
+    assert_eq!(
+        cfg["effective_cpu_quota"].as_str(),
+        Some("off"),
+        "cfg={cfg}"
+    );
+
+    // Config false leaves job uncapped with no warning.
+    let uncapped = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .args(["-c", "2", "--", "/bin/sh", "-c", read_cpu_max])
+        .output()
+        .unwrap();
+    assert!(
+        uncapped.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&uncapped.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&uncapped.stdout)
+            .trim()
+            .starts_with("max "),
+        "stdout={:?}",
+        String::from_utf8_lossy(&uncapped.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&uncapped.stderr), "");
+
+    // RATION_CPU_QUOTA=1 overrides config file false.
+    let env_on = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env("RATION_CPU_QUOTA", "1")
+        .args(["-c", "2", "-q", "--", "/bin/sh", "-c", read_cpu_max])
+        .output()
+        .unwrap();
+    assert!(
+        env_on.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&env_on.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&env_on.stdout).trim(),
+        "200000 100000"
+    );
+
+    // --env overrides config file false too.
+    let flag_on = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .args([
+            "-c",
+            "2",
+            "-q",
+            "-e",
+            "RATION_CPU_QUOTA=1",
+            "--",
+            "/bin/sh",
+            "-c",
+            read_cpu_max,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        flag_on.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&flag_on.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&flag_on.stdout).trim(),
+        "200000 100000"
+    );
+
+    // A daemon auto-started with RATION_CPU_QUOTA=0 in its environment still caps a later submit
+    // that lacks RATION_CPU_QUOTA.
+    let env_iso = TestEnv::new("linux-daemon-env-iso");
+    let start = env_iso
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env("RATION_CPU_QUOTA", "0")
+        .args(["-c", "2", "-q", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let sub = env_iso
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("RATION_CPU_QUOTA")
+        .args([
+            "submit",
+            "-c",
+            "2",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            read_cpu_max,
+        ])
+        .output()
+        .unwrap();
+    let sid = job_id(&sub);
+    let wait = env_iso.run(&["wait", &sid.to_string(), "--timeout", "10"]);
+    assert!(
+        wait.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&wait.stdout).trim(),
+        "200000 100000",
+        "daemon's own RATION_CPU_QUOTA=0 env must not uncap later submits"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cpu_quota_systemd_failure_does_not_run_uncapped() {
+    use std::io::Read as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some((env, _)) = require_linux_user_scope_quota("qfail") else {
+        return;
+    };
+
+    // Short names keep the socket path under the Unix socket length limit.
+    let fake_xdg = env.dir.join("x");
+    let systemd_dir = fake_xdg.join("systemd");
+    std::fs::create_dir_all(&systemd_dir).unwrap();
+    let sock_path = systemd_dir.join("private");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        let mut first = true;
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(mut stream) = conn
+                && first
+            {
+                first = false;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut b = [0u8; 1];
+                let _ = stream.read(&mut b);
+            }
+        }
+    });
+
+    let marker = env.dir.join("should-not-exist");
+    let out = env
+        .cmd()
+        .env_remove("RATION_MAX_CPUS")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", &fake_xdg)
+        .args([
+            "-c",
+            "2",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch '{}'", marker.display()),
+        ])
+        .output()
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = UnixStream::connect(&sock_path);
+    let _ = server.join();
+
+    assert!(
+        !out.status.success(),
+        "systemd-run failure must exit non-zero, stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "command must not run uncapped when systemd-run fails after probe"
+    );
 }

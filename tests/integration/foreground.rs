@@ -68,7 +68,12 @@ fn foreground_run_reports_clamped_cpu_request() {
     assert!(quiet.status.success());
     assert_eq!(String::from_utf8_lossy(&quiet.stderr), "");
 
-    let exact = env.run(&["-c", "4", "--", "true"]);
+    let exact = env
+        .cmd()
+        .env("RATION_CPU_QUOTA", "0")
+        .args(["-c", "4", "--", "true"])
+        .output()
+        .unwrap();
     assert!(exact.status.success());
     assert_eq!(String::from_utf8_lossy(&exact.stderr), "");
 }
@@ -1104,6 +1109,70 @@ with open({count_str:?}, "w") as f:
         count.trim(),
         "1",
         "foreground cancel should deliver SIGTERM once, got {count}"
+    );
+
+    // Separate-session (`setsid`) worker: root exits immediately on SIGTERM while the `setsid`
+    // worker traps SIGTERM for graceful cleanup. Scope cleanup must NOT fire on a populated scope
+    // and deliver a second SIGTERM during daemon-owned grace teardown.
+    let sid_ready = env.dir.join("sid_ready");
+    let sid_count = env.dir.join("sid_term_count");
+    let sid_ready_str = sid_ready.display().to_string();
+    let sid_count_str = sid_count.display().to_string();
+    let sid_script = format!(
+        r#"
+import os, signal, subprocess, sys, time
+worker = r'''
+import os, signal, time
+os.setsid()
+count = 0
+done = False
+def on_term(_sig, _frame):
+    global count, done
+    count += 1
+    with open({sid_count_str:?}, "w") as f:
+        f.write(str(count))
+    done = True
+signal.signal(signal.SIGTERM, on_term)
+with open({sid_ready_str:?}, "w") as f:
+    f.write("READY")
+while not done:
+    time.sleep(0.02)
+time.sleep(0.4)
+with open({sid_count_str:?}, "w") as f:
+    f.write(str(count))
+'''
+subprocess.Popen([sys.executable, "-c", worker])
+time.sleep(30)
+"#
+    );
+    let fg_sid = env
+        .cmd()
+        .args(["-q", "-c", "1", "--", "python3", "-c", &sid_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&sid_ready, "setsid worker never became ready");
+    thread::sleep(Duration::from_millis(80));
+    let st2: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+    let sid_id = st2["running"][0]["id"].as_u64().unwrap();
+    assert!(env.run(&["cancel", &sid_id.to_string()]).status.success());
+    let _ = fg_sid.wait_with_output().unwrap();
+    // Wait briefly for daemon grace teardown to finish and worker to flush final count.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let s: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        if s["running"].as_array().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let sid_term = std::fs::read_to_string(&sid_count).unwrap();
+    assert_eq!(
+        sid_term.trim(),
+        "1",
+        "foreground cancel sent duplicate SIGTERM to setsid worker: count={sid_term}"
     );
 }
 

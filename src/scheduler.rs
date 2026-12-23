@@ -339,7 +339,8 @@ impl Scheduler {
     }
 
     /// Restart a running job's runtime clock once when its child process starts so pre-spawn
-    /// work (such as `--exclusive` load sampling) does not count against `--time-limit`.
+    /// work (such as `--exclusive` load sampling or quota preflight) does not count against
+    /// `--time-limit`.
     pub fn mark_child_started(&mut self, job_id: JobId) {
         if let Some(job) = self.running.get_mut(&job_id)
             && job.awaiting_spawn
@@ -1621,6 +1622,8 @@ impl Scheduler {
             max_mem_mb: self.max_mem_mb,
             used_mem_mb: self.used_mem_mb(),
             cpu_pool,
+            cpu_quota: None,
+            submit_cpu_quota: None,
             held_locks: self
                 .held_locks
                 .iter()

@@ -235,7 +235,7 @@ fn dispatch_cli(args: &[String]) -> Result<i32, CliErr> {
 
 macro_rules! exec_options_help {
     () => {
-        "  -c, --cpus <N>             Reserve N CPUs and cap thread counts (default: max_cpus; 0 for unrationed)
+        "  -c, --cpus <N>             Reserve N CPUs and cap threads/CPU quota (default: max_cpus; 0 for unrationed)
   -x, --exclusive            Wait for active jobs to finish, then run alone at normal priority
   -m, --mem <SIZE>           Memory reservation (e.g. 512M, 8G, 16GiB)
   -H, --host <NAME>          Target host (local or SSH alias)
@@ -454,6 +454,15 @@ fn parse_exec_flags(
         ));
     }
     validate_exec_command(&argv, shell.as_deref())?;
+    if let Some(raw) = set_env
+        .get("RATION_CPU_QUOTA")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && config::parse_bool(raw).is_none()
+    {
+        eprintln!("[ration] warning: invalid RATION_CPU_QUOTA '{raw}' (ignoring)");
+    }
 
     let mode = if exclusive {
         Mode::Exclusive { cpus }
@@ -1984,13 +1993,14 @@ fn cmd_config(mut parser: Parser) -> Result<i32, CliErr> {
             other => return Err(other.unexpected().into()),
         }
     }
-    let cfg = EffectiveConfig::load();
+    let mut cfg = EffectiveConfig::load();
     if !cfg.config_errors.is_empty() {
         return Err(CliErr::Runtime(format!(
             "invalid configuration: {}",
             cfg.config_errors.join("; ")
         )));
     }
+    cfg.effective_cpu_quota = sys::cpu_quota_status(cfg.cpu_quota, None);
     out_println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
     if let Ok(Some(Response::Status(snap))) =
         client::send_local_if_running(&cfg, &Request::Status {})
@@ -2367,6 +2377,7 @@ fn print_global_help() {
             "  RATION_DEFAULT_CPUS        Default -c reservation for shared jobs (default: max_cpus; 0 for unrationed)\n",
             "  RATION_MAX_MEM             Override memory budget (e.g. 48G)\n",
             "  RATION_CPU_POOL            Linux CPU list to restrict jobs to (e.g. 0-63; unset leaves jobs unpinned)\n",
+            "  RATION_CPU_QUOTA           Set to 0/false to disable Linux cgroup v2 CPU limits for -c N (default: true)\n",
             "  RATION_SHARED_QOS          Override shared QoS (auto|background|none)\n",
             "  RATION_IDLE_SECS           Auto-exit daemon after N idle seconds (default: 600; 0 disables)\n",
             "  RATION_ALLOW_SUBMIT        Set to 0/false for lease-only mode (disables `submit`)\n",

@@ -776,6 +776,460 @@ pub fn detect_present_cpus() -> Vec<u32> {
     Vec::new()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v2_dir_has_limit(dir: &Path) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(dir.join("cpu.max"))
+        && raw
+            .split_whitespace()
+            .next()
+            .is_some_and(|q| q.parse::<u64>().is_ok())
+    {
+        return true;
+    }
+    for file in ["memory.max", "memory.high"] {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(file))
+            && raw.trim().parse::<u64>().is_ok()
+        {
+            return true;
+        }
+    }
+    std::fs::read_to_string(dir.join("cpuset.cpus")).is_ok_and(|raw| !raw.trim().is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CgroupScopeSafety {
+    Safe,
+    NoCgroupV2,
+    OutsideUserSlice,
+    EnclosingLimit,
+}
+
+/// Check whether migrating into
+/// `<cgroup_root>/user.slice/user-<uid>.slice/user@<uid>.service/app.slice` is safe.
+/// Requires cgroup v2 inside `user-<uid>.slice`, with none of `cpu.max`, `memory.max`,
+/// `memory.high`, or `cpuset.cpus` set on any cgroup from the process's cgroup up to
+/// (excluding) the first ancestor shared with `app.slice`.
+#[cfg(any(target_os = "linux", test))]
+fn classify_cgroup_v2_for_user_scope(
+    cgroup_root: &Path,
+    uid: u32,
+    proc_self_cgroup: Option<&str>,
+) -> CgroupScopeSafety {
+    if proc_self_cgroup.and_then(parse_cgroup_v2_path).is_none() {
+        return CgroupScopeSafety::NoCgroupV2;
+    }
+    let ancestors = cgroup_v2_ancestors(cgroup_root, proc_self_cgroup);
+    let Some(leaf) = ancestors.first() else {
+        return CgroupScopeSafety::OutsideUserSlice;
+    };
+    let user_slice = cgroup_root.join(format!("user.slice/user-{uid}.slice"));
+    if !leaf.starts_with(&user_slice) {
+        return CgroupScopeSafety::OutsideUserSlice;
+    }
+    let app_slice = user_slice.join(format!("user@{uid}.service/app.slice"));
+    for dir in &ancestors {
+        if app_slice.starts_with(dir) {
+            break;
+        }
+        if cgroup_v2_dir_has_limit(dir) {
+            return CgroupScopeSafety::EnclosingLimit;
+        }
+    }
+    CgroupScopeSafety::Safe
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_env_value(
+    key: &str,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    set_env.get(key).cloned().or_else(|| match env {
+        Some(map) => map.get(key).cloned(),
+        None => std::env::var(key).ok(),
+    })
+}
+
+/// Probe `$XDG_RUNTIME_DIR/systemd/private` (the socket `systemd-run --user` connects to).
+/// Requires an absolute `XDG_RUNTIME_DIR` and `SO_PEERCRED` matching UID with a visible PID.
+#[cfg(target_os = "linux")]
+fn systemd_user_bus_reachable(
+    uid: u32,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> bool {
+    let Some(xdg) = lookup_env_value("XDG_RUNTIME_DIR", env, set_env) else {
+        return false;
+    };
+    let xdg_path = Path::new(&xdg);
+    if !xdg_path.is_absolute() {
+        return false;
+    }
+    let Ok(stream) = UnixStream::connect(xdg_path.join("systemd/private")) else {
+        return false;
+    };
+    peer_uid(&stream).ok() == Some(uid) && peer_pid(&stream).is_some()
+}
+
+/// Resolved `systemd-run --user --scope` wrapper command and its unique `.scope` unit name.
+pub struct SystemdScopeWrap {
+    pub unit_name: String,
+    pub argv: Vec<String>,
+}
+
+/// Result of deciding whether to wrap a command in a transient user systemd scope.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum SystemdQuotaOutcome {
+    Wrap(SystemdScopeWrap),
+    Skip,
+    Unavailable(&'static str),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_major_version(output: &str) -> Option<u32> {
+    let first_line = output.lines().next()?;
+    let mut words = first_line.split_whitespace();
+    if words.next() != Some("systemd") {
+        return None;
+    }
+    let ver = words.next()?;
+    let digits: String = ver.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_run_major_version(bin: &str) -> Option<u32> {
+    static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
+            .flatten()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_system_bin(name: &str) -> Option<String> {
+    for prefix in ["/usr/bin", "/bin"] {
+        let cand = Path::new(prefix).join(name);
+        if is_executable(&cand) {
+            return cand.to_str().map(str::to_string);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if is_executable(&cand) {
+                return cand.to_str().map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+enum QuotaProbeError {
+    NoCgroupV2,
+    OutsideUserSlice,
+    EnclosingLimit,
+    CpuNotDelegated,
+    BusUnreachable,
+    SystemdRunMissing,
+    SystemdVersionUnknown,
+    LingeringOff,
+}
+
+#[cfg(target_os = "linux")]
+impl QuotaProbeError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NoCgroupV2 => "no cgroup v2",
+            Self::OutsideUserSlice => "outside user systemd slice",
+            Self::EnclosingLimit => "enclosing cgroup sets limits",
+            Self::CpuNotDelegated => "cpu controller not delegated",
+            Self::BusUnreachable => "systemd user bus unreachable",
+            Self::SystemdRunMissing => "systemd-run not found",
+            Self::SystemdVersionUnknown => "systemd version unknown",
+            Self::LingeringOff => "lingering is off; run loginctl enable-linger",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_systemd_cpu_quota_bin(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    launching_pid: Option<u32>,
+) -> Result<&'static str, QuotaProbeError> {
+    let uid = current_euid();
+    let cg_path = match launching_pid {
+        Some(pid) => format!("/proc/{pid}/cgroup"),
+        None => "/proc/self/cgroup".to_string(),
+    };
+    let proc_cg = std::fs::read_to_string(&cg_path).map_err(|_| QuotaProbeError::NoCgroupV2)?;
+    match classify_cgroup_v2_for_user_scope(Path::new("/sys/fs/cgroup"), uid, Some(&proc_cg)) {
+        CgroupScopeSafety::Safe => {}
+        CgroupScopeSafety::NoCgroupV2 => return Err(QuotaProbeError::NoCgroupV2),
+        CgroupScopeSafety::OutsideUserSlice => return Err(QuotaProbeError::OutsideUserSlice),
+        CgroupScopeSafety::EnclosingLimit => return Err(QuotaProbeError::EnclosingLimit),
+    }
+
+    // Require delegated `cpu` controller on `user@<euid>.service`.
+    let user_service_ctrl = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+    ));
+    let ctrls = std::fs::read_to_string(&user_service_ctrl)
+        .map_err(|_| QuotaProbeError::CpuNotDelegated)?;
+    if !ctrls.split_whitespace().any(|c| c == "cpu") {
+        return Err(QuotaProbeError::CpuNotDelegated);
+    }
+
+    if !systemd_user_bus_reachable(uid, env, set_env) {
+        return Err(QuotaProbeError::BusUnreachable);
+    }
+
+    static SYSTEMD_RUN: OnceLock<Option<String>> = OnceLock::new();
+    let bin = SYSTEMD_RUN
+        .get_or_init(|| find_system_bin("systemd-run"))
+        .as_deref()
+        .ok_or(QuotaProbeError::SystemdRunMissing)?;
+
+    if !user_lingers(uid) {
+        return Err(QuotaProbeError::LingeringOff);
+    }
+    Ok(bin)
+}
+
+/// Check whether systemd keeps the user's service running after their last logout. Without
+/// lingering, logging out would stop every job that runs in that service.
+#[cfg(target_os = "linux")]
+fn user_lingers(uid: u32) -> bool {
+    let Some(bin) = find_system_bin("loginctl") else {
+        return false;
+    };
+    // Query by UID because static musl builds can't look up the names of network users.
+    Command::new(bin)
+        .args([
+            "show-user",
+            &uid.to_string(),
+            "--property=Linger",
+            "--value",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.stdout.trim_ascii() == b"yes")
+}
+
+/// Human-readable Linux cgroup v2 CPU limit status for `ration config` and `ration status`.
+/// Returns `None` off Linux.
+#[cfg(target_os = "linux")]
+pub fn cpu_quota_status(enabled: bool, launching_pid: Option<u32>) -> Option<String> {
+    if !enabled {
+        return Some("off".to_string());
+    }
+    let empty = BTreeMap::new();
+    let desc = match probe_systemd_cpu_quota_bin(None, &empty, launching_pid) {
+        Ok(_) => "enforced".to_string(),
+        Err(err) => format!("not enforced ({})", err.reason()),
+    };
+    Some(desc)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_quota_status(_enabled: bool, _launching_pid: Option<u32>) -> Option<String> {
+    None
+}
+
+/// Build a `systemd-run --user --scope` prefix enforcing `CPUQuota=<effective_cpus * 100>%`
+/// (`cpu.max`) when delegated cgroup v2 CPU limits are available. Low-priority jobs also get
+/// `CPUWeight=11` (the cgroup weight equivalent of nice 10).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn systemd_cpu_quota_prefix(
+    effective_cpus: u32,
+    enabled: bool,
+    low_priority: bool,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    inner_prog: &str,
+    resolved_prog: &str,
+    inner_args: &[String],
+) -> SystemdQuotaOutcome {
+    if !enabled || effective_cpus == 0 {
+        return SystemdQuotaOutcome::Skip;
+    }
+    // Avoid double-wrapping when the user is already invoking `systemd-run` directly.
+    if Path::new(inner_prog).file_name().and_then(|n| n.to_str()) == Some("systemd-run")
+        || Path::new(resolved_prog)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("systemd-run")
+    {
+        return SystemdQuotaOutcome::Skip;
+    }
+    let bin = match probe_systemd_cpu_quota_bin(env, set_env, None) {
+        Ok(bin) => bin,
+        Err(err) => return SystemdQuotaOutcome::Unavailable(err.reason()),
+    };
+
+    // Starting in systemd 258, `systemd-run --scope` defaults to `--expand-environment=yes`,
+    // rewriting `$NAME` / `${NAME}` inside command arguments before exec. Check `resolved_prog`
+    // and `inner_args` for `$`, and only run `--version` when one is present: pass
+    // `--expand-environment=no` on systemd >= 254, or run unwrapped if version detection fails.
+    let needs_no_expand = resolved_prog.contains('$') || inner_args.iter().any(|a| a.contains('$'));
+    let pass_no_expand = if needs_no_expand {
+        match systemd_run_major_version(bin) {
+            Some(v) if v >= 254 => true,
+            Some(_) => false,
+            None => {
+                return SystemdQuotaOutcome::Unavailable(
+                    QuotaProbeError::SystemdVersionUnknown.reason(),
+                );
+            }
+        }
+    } else {
+        false
+    };
+
+    // Use an explicit unique scope name so jobs that exec into their own `systemd-run --scope`
+    // in the same PID do not collide with systemd 256+'s default `run-p<PID>-i<pidfd>.scope`.
+    static SCOPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts_low = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u32;
+    let unit_stem = format!("ration-{pid}-{seq}-{ts_low:x}");
+    let unit_name = format!("{unit_stem}.scope");
+    let quota_pct = effective_cpus.saturating_mul(100);
+    let mut argv = vec![
+        bin.to_string(),
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--collect".to_string(),
+        "-q".to_string(),
+        format!("--unit={unit_stem}"),
+    ];
+    if pass_no_expand {
+        argv.push("--expand-environment=no".to_string());
+    }
+    argv.push("-p".to_string());
+    argv.push(format!("CPUQuota={quota_pct}%"));
+    if low_priority {
+        argv.push("-p".to_string());
+        argv.push("CPUWeight=11".to_string());
+    }
+    argv.push("--".to_string());
+    SystemdQuotaOutcome::Wrap(SystemdScopeWrap { unit_name, argv })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub fn systemd_cpu_quota_prefix(
+    _effective_cpus: u32,
+    _enabled: bool,
+    _low_priority: bool,
+    _env: Option<&BTreeMap<String, String>>,
+    _set_env: &BTreeMap<String, String>,
+    _inner_prog: &str,
+    _resolved_prog: &str,
+    _inner_args: &[String],
+) -> SystemdQuotaOutcome {
+    SystemdQuotaOutcome::Skip
+}
+
+/// Clean up a transient `ration-*.scope` after the job's root process exits: if surviving
+/// processes keep the cgroup populated, clear `CPUQuota` when the budget is returned; if the
+/// cgroup is empty and `stop_if_empty` is set (signaled or cancelled jobs), stop the unit so
+/// systemd does not leave an empty scope behind.
+#[cfg(target_os = "linux")]
+pub fn finish_systemd_scope_best_effort(
+    unit_name: &str,
+    stop_if_empty: bool,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) {
+    let uid = current_euid();
+    let events_path = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit_name}/cgroup.events"
+    ));
+    let Ok(events) = std::fs::read_to_string(&events_path) else {
+        return;
+    };
+    let args: &[&str] = if events.lines().any(|l| l.trim() == "populated 1") {
+        &[
+            "--user",
+            "set-property",
+            "--runtime",
+            unit_name,
+            "CPUQuota=",
+        ]
+    } else if stop_if_empty && events.lines().any(|l| l.trim() == "populated 0") {
+        &["--user", "stop", "--no-block", "-q", unit_name]
+    } else {
+        return;
+    };
+
+    static SYSTEMCTL: OnceLock<Option<String>> = OnceLock::new();
+    let Some(bin) = SYSTEMCTL
+        .get_or_init(|| find_system_bin("systemctl"))
+        .as_ref()
+    else {
+        return;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        match lookup_env_value(key, env, set_env) {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn finish_systemd_scope_best_effort(
+    _unit_name: &str,
+    _stop_if_empty: bool,
+    _env: Option<&BTreeMap<String, String>>,
+    _set_env: &BTreeMap<String, String>,
+) {
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_numa_nodes() -> Option<u32> {
     let raw = std::fs::read_to_string("/sys/devices/system/node/online").ok()?;
@@ -1712,7 +2166,7 @@ fn write_fd_bounded(
         }
         let poll_ms = match deadline {
             Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                Some(rem) => (rem.as_millis().min(50) as libc::c_int).max(1),
+                Some(rem) => (rem.as_millis() as libc::c_int).max(1),
                 None => return Err(io::Error::from(io::ErrorKind::TimedOut)),
             },
             None => 50,
@@ -2534,7 +2988,17 @@ mod tests {
     }
 
     #[test]
-    fn write_fd_bounded_does_not_stall_on_stream_socket() {
+    fn cgroup_path_sanitization_leaf_limit_check_and_bounded_socket_write() {
+        let root = std::env::temp_dir().join(format!(
+            "rationd-sys-misc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
         // 1. Cgroup paths are walked from leaf to root.
         let dirs = cgroup_ancestor_dirs(Path::new("/sys/fs/cgroup"), Some("/user.slice/app"));
         assert_eq!(
@@ -2546,7 +3010,77 @@ mod tests {
             ]
         );
 
-        // 2. `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
+        // 2. Cgroup v2 safety check for user-scope migration.
+        let cg_root = root.join("cg");
+        let uid = 1000u32;
+        let user_slice = cg_root.join("user.slice/user-1000.slice");
+        let session = user_slice.join("session-1.scope");
+        let custom_slice = user_slice.join("user@1000.service/custom.slice");
+        let custom_leaf = custom_slice.join("run-1.scope");
+        let slurm_leaf = cg_root.join("slurm/uid_1000/job_1");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&custom_leaf).unwrap();
+        std::fs::create_dir_all(&slurm_leaf).unwrap();
+        // Limits on shared ancestors (`user-1000.slice`) and unconstrained `max` do not block.
+        std::fs::write(user_slice.join("memory.max"), "8589934592\n").unwrap();
+        std::fs::write(session.join("memory.max"), "max\n").unwrap();
+        std::fs::write(session.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(
+                &cg_root,
+                uid,
+                Some("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            ),
+            CgroupScopeSafety::Safe
+        );
+        // Non-user slice (Slurm/Docker/system.slice) is never migrated.
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(&cg_root, uid, Some("0::/slurm/uid_1000/job_1\n"),),
+            CgroupScopeSafety::OutsideUserSlice
+        );
+        // Enclosing custom slice limit (`memory.max` on parent slice) blocks migration.
+        std::fs::write(custom_slice.join("memory.max"), "268435456\n").unwrap();
+        std::fs::write(custom_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(
+                &cg_root,
+                uid,
+                Some("0::/user.slice/user-1000.slice/user@1000.service/custom.slice/run-1.scope\n"),
+            ),
+            CgroupScopeSafety::EnclosingLimit
+        );
+        // Pure cgroup v1 (no `0::` line) is reported distinctly as `NoCgroupV2`.
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(&cg_root, uid, Some("2:cpu:/user.slice\n")),
+            CgroupScopeSafety::NoCgroupV2
+        );
+        // `cpu.max`, `memory.max`, `memory.high`, and `cpuset.cpus` each block migration.
+        for (file, val) in [
+            ("cpu.max", "400000 100000\n"),
+            ("memory.max", "4294967296\n"),
+            ("memory.high", "2147483648\n"),
+            ("cpuset.cpus", "0-3\n"),
+        ] {
+            let dir = root.join(format!("lim-{file}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), val).unwrap();
+            assert!(
+                cgroup_v2_dir_has_limit(&dir),
+                "expected {file}={val:?} to count as explicit limit"
+            );
+        }
+
+        assert_eq!(
+            parse_systemd_major_version("systemd 258 (258.1-1)\n+PAM"),
+            Some(258)
+        );
+        assert_eq!(
+            parse_systemd_major_version("systemd 253.4 (253)"),
+            Some(253)
+        );
+        assert_eq!(parse_systemd_major_version("not systemd"), None);
+
+        // 3. `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
         //    `SO_SNDLOWAT=1` and only 1 byte free.
         use std::io::{Read, Write};
         let (mut sock_w, mut sock_r) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -2575,7 +3109,7 @@ mod tests {
         let t0 = Instant::now();
         let _ = write_fd_bounded(
             wfd,
-            b"[ration] warning: stderr test\n",
+            b"[ration] warning: host is busy\n",
             Some(Duration::from_millis(50)),
             false,
             None,
@@ -2585,6 +3119,8 @@ mod tests {
             "write_fd_bounded stalled on stream socket with 1 byte free: {:?}",
             t0.elapsed()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]

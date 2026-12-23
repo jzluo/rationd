@@ -329,6 +329,13 @@ fn render_header(out: &mut String, host: &str, snap: &StatusSnapshot, opts: Rend
     if let Some(pool) = snap.cpu_pool.as_deref() {
         details.push(format!("pool {}", sanitize(pool)));
     }
+    if let Some(quota) = snap.cpu_quota.as_deref() {
+        let mut text = format!("CPU limits {}", sanitize(quota));
+        if let Some(submit_quota) = snap.submit_cpu_quota.as_deref() {
+            text.push_str(&format!("; submitted jobs {}", sanitize(submit_quota)));
+        }
+        details.push(text);
+    }
     if snap.daemon_pid == 0 {
         details.push("auto-starts on first job".to_string());
     } else {
@@ -899,6 +906,8 @@ mod tests {
             max_mem_mb: Some(1_547_289),
             used_mem_mb: 192 * 1024,
             cpu_pool: Some("0-63".to_string()),
+            cpu_quota: None,
+            submit_cpu_quota: None,
             held_locks: Vec::new(),
             exclusive_active: None,
             shared_qos: ResolvedQos::Nice,
@@ -1269,6 +1278,47 @@ esx2  active  CPU 64/64  mem 192G/1511G  2 running, 2 queued
             mem_total_mb: None,
             scope: LoadScope::Host,
         });
+
+        // 7. `cpu_quota` and `submit_cpu_quota` render on the hardware line when present.
+        let mut quota_warn = container.clone();
+        quota_warn.cpu_quota = Some("not enforced (outside user systemd slice)".to_string());
+        let mut quota_out = String::new();
+        render_status(
+            &mut quota_out,
+            "tiny-pod",
+            &quota_warn,
+            10_000,
+            RenderOpts {
+                width: Some(120),
+                color: false,
+            },
+        );
+        assert!(
+            quota_out.contains("CPU limits not enforced (outside user systemd slice)"),
+            "expected cpu_quota enforcement status on hardware line:\n{quota_out}"
+        );
+
+        let mut split_quota = laptop.clone();
+        split_quota.cpu_quota = Some("enforced".to_string());
+        split_quota.submit_cpu_quota =
+            Some("not enforced (enclosing cgroup sets limits)".to_string());
+        let mut split_out = String::new();
+        render_status(
+            &mut split_out,
+            "devbox",
+            &split_quota,
+            10_000,
+            RenderOpts {
+                width: Some(160),
+                color: false,
+            },
+        );
+        assert!(
+            split_out.contains(
+                "CPU limits enforced; submitted jobs not enforced (enclosing cgroup sets limits)"
+            ),
+            "expected split foreground/submitted quota status on hardware line:\n{split_out}"
+        );
         let mut tie_same_out = String::new();
         render_status(
             &mut tie_same_out,
