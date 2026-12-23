@@ -1149,3 +1149,111 @@ fn watch_quits_on_q_and_restores_the_terminal() {
     pty.expect("got=typed");
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn offline_status_and_non_tty_watch_report_host_load_without_starting_daemon() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let env = TestEnv::new("offline-load");
+
+    // 1. Offline `ration status --json` populates valid `host_load` without starting a daemon.
+    let json_out = env.run(&["status", "--json"]);
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status --json must not auto-start daemon"
+    );
+    let snap: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(snap["daemon_pid"], 0);
+    let load = &snap["host_load"];
+    let cpu_total = load["cpu_total"]
+        .as_u64()
+        .expect("missing host_load.cpu_total");
+    let cpu_busy = load["cpu_busy"]
+        .as_f64()
+        .expect("missing host_load.cpu_busy");
+    assert!(cpu_total > 0, "load={load}");
+    assert!(
+        (0.0..=cpu_total as f64).contains(&cpu_busy),
+        "cpu_busy out of range: load={load}"
+    );
+    let scope = load["scope"].as_str().expect("missing host_load.scope");
+    assert!(matches!(scope, "host" | "container"), "scope={scope}");
+    let mem_total = load["mem_total_mb"]
+        .as_u64()
+        .expect("missing host_load.mem_total_mb");
+    let mem_used = load["mem_used_mb"]
+        .as_u64()
+        .expect("missing host_load.mem_used_mb");
+    assert!(mem_total > 0 && mem_used <= mem_total, "load={load}");
+
+    // 2. Offline human-readable `ration status` prints the live load line without starting a daemon.
+    let text_out = env.run(&["status"]);
+    assert!(
+        text_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status must not auto-start daemon"
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    let expected_label = if scope == "container" {
+        "container load:"
+    } else {
+        "host load:"
+    };
+    assert!(
+        text.contains(expected_label) && text.contains("CPUs") && text.contains("RAM"),
+        "expected live load line in offline status:\n{text}"
+    );
+
+    // 3. Non-TTY `ration status -w 0.2` renders live load lines across frames without starting a daemon.
+    let mut watch = env
+        .cmd()
+        .args(["status", "-w", "0.2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = watch.stdout.take().unwrap();
+    let mut captured = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.matches(expected_label).count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "non-TTY watch did not emit 2 load frames; output={captured:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+            let mut buf = [0u8; 4096];
+            let n = stdout.read(&mut buf).unwrap();
+            assert!(n > 0, "watch closed stdout early; output={captured:?}");
+            captured.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    drop(stdout);
+    let exit = watch.wait().unwrap();
+    assert!(
+        exit.code() == Some(141) || exit.success(),
+        "unexpected non-TTY watch exit: {exit:?}"
+    );
+    assert!(
+        !captured.contains('\x1b'),
+        "non-TTY watch emitted ANSI escapes: {captured:?}"
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status -w must not auto-start daemon while offline"
+    );
+}

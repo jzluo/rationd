@@ -1,4 +1,5 @@
 use crate::config::{self, EffectiveConfig};
+use crate::load;
 use crate::protocol::{
     JobId, JobOrigin, JobState, JobSummary, LogStream, MAX_WIRE_LINE_BYTES, Mode, Request,
     Response, read_bounded_line,
@@ -157,6 +158,7 @@ struct ManagedExecSpec {
 
 struct DaemonState {
     scheduler: Mutex<Scheduler>,
+    cpu_pool_ids: Vec<u32>,
     lease_cancel_streams: Mutex<BTreeMap<JobId, UnixStream>>,
     pending_managed: Mutex<BTreeMap<JobId, ManagedExecSpec>>,
     job_done_cv: Condvar,
@@ -293,6 +295,22 @@ impl DaemonState {
                     return;
                 }
 
+                let mut preamble = String::new();
+                if exec.mode.is_exclusive() {
+                    let sampled = load::sample_host_load(&st_worker.cpu_pool_ids);
+                    let startable = {
+                        let sched = st_worker.scheduler.lock().unwrap();
+                        st_worker.is_managed_job_startable(&sched, job_id)
+                    };
+                    if !startable {
+                        st_worker.finish_and_notify(job_id, None, Some("cancelled before start"));
+                        return;
+                    }
+                    if let Some(w) = sampled.as_ref().and_then(load::external_busy_warning) {
+                        preamble.push_str(&format!("[ration] warning: {w}\n"));
+                    }
+                }
+
                 let (out_path, err_path) = st_worker.log_paths(job_id);
                 let cwd_path = if exec.cwd.is_empty() {
                     None
@@ -326,7 +344,8 @@ impl DaemonState {
                     env: effective_env,
                     set_env: &exec.set_env,
                 };
-                match runner::spawn_managed(&spawn_spec, &out_path, &err_path) {
+                let stderr_preamble = (!preamble.is_empty()).then_some(preamble.as_str());
+                match runner::spawn_managed(&spawn_spec, &out_path, &err_path, stderr_preamble) {
                     Ok(mut child) => {
                         let pid = child.id();
                         let start_time = sys::process_start_time(pid);
@@ -812,6 +831,7 @@ pub fn run_daemon(
     scheduler.restore_recent(initial_recent);
     let state = Arc::new(DaemonState {
         scheduler: Mutex::new(scheduler),
+        cpu_pool_ids: cfg.cpu_pool_ids.clone(),
         lease_cancel_streams: Mutex::new(BTreeMap::new()),
         pending_managed: Mutex::new(BTreeMap::new()),
         job_done_cv: Condvar::new(),
@@ -1066,7 +1086,9 @@ fn handle_connection(state: Arc<DaemonState>, mut stream: UnixStream) {
             );
         }
         Request::Status {} => {
-            let snap = state.scheduler.lock().unwrap().snapshot(std::process::id());
+            let host_load = load::sample_host_load(&state.cpu_pool_ids);
+            let mut snap = state.scheduler.lock().unwrap().snapshot(std::process::id());
+            snap.host_load = host_load;
             let _ = write_response(&mut stream, &Response::Status(snap));
         }
         Request::Pause { admin_token } => {
@@ -1510,6 +1532,14 @@ fn handle_acquire(
                                 (sid > 0).then_some(sid),
                             );
                             st_watch.apply_deferred_effects(effects);
+                        } else {
+                            // Cross-PID-namespace foreground clients deliberately skip PGID
+                            // registration, but still start their runtime clock once spawned.
+                            st_watch
+                                .scheduler
+                                .lock()
+                                .unwrap()
+                                .mark_child_started(job_id);
                         }
                     }
                     Ok(Request::Release { exit_code }) => {

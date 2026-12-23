@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod cpuset;
 mod daemon;
+mod load;
 mod protocol;
 mod runner;
 mod scheduler;

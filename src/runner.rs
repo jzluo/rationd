@@ -4,7 +4,7 @@ use crate::protocol::{JobId, Mode};
 use crate::sys::{self, ForegroundSignalGuard, JobTarget, TtyForegroundGuard};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -578,9 +578,13 @@ pub fn spawn_managed(
     spec: &SpawnSpec<'_>,
     stdout_path: &Path,
     stderr_path: &Path,
+    stderr_preamble: Option<&str>,
 ) -> io::Result<Child> {
     let out_file = sys::create_private_file(stdout_path, false)?;
-    let err_file = sys::create_private_file(stderr_path, false)?;
+    let mut err_file = sys::create_private_file(stderr_path, false)?;
+    if let Some(msg) = stderr_preamble {
+        let _ = err_file.write_all(msg.as_bytes());
+    }
 
     let mut cmd = build_command(spec, true)?;
     cmd.stdin(Stdio::null())

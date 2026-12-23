@@ -1855,3 +1855,552 @@ fn forced_stop_clamps_active_cancel_and_kills_escaped_child() {
         }
     }
 }
+
+#[test]
+fn daemon_reports_host_load_and_idle_exits() {
+    let env = TestEnv::new("daemon-load-idle");
+
+    // 1. Online `status --json` reports valid `host_load` and `RATION_IDLE_SECS=1` still auto-exits.
+    let run = env
+        .cmd()
+        .env("RATION_IDLE_SECS", "1")
+        .args(["-q", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(env.sock.exists());
+
+    let st = env
+        .cmd()
+        .env("RATION_IDLE_SECS", "1")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let snap: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert!(snap["daemon_pid"].as_u64().unwrap() > 0);
+    let load = &snap["host_load"];
+    let cpu_total = load["cpu_total"].as_u64().unwrap();
+    let cpu_busy = load["cpu_busy"].as_f64().unwrap();
+    assert!(cpu_total > 0 && (0.0..=cpu_total as f64).contains(&cpu_busy));
+    assert!(load["mem_total_mb"].as_u64().unwrap() > 0);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while env.sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not idle-exit with RATION_IDLE_SECS=1"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // 2. With RATION_IDLE_SECS=3, sleep past a 1s housekeeping tick while idle, verify on-demand
+    //    live status, then verify idle auto-exit still fires.
+    let run2 = env
+        .cmd()
+        .env("RATION_IDLE_SECS", "3")
+        .args(["-q", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(run2.status.success());
+    thread::sleep(Duration::from_millis(1300));
+    let st2 = env
+        .cmd()
+        .env("RATION_IDLE_SECS", "3")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(st2.status.success());
+    let snap2: Value = serde_json::from_slice(&st2.stdout).unwrap();
+    assert!(snap2["daemon_pid"].as_u64().unwrap() > 0);
+    assert!(snap2["host_load"]["cpu_total"].as_u64().unwrap() > 0);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while env.sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not idle-exit after status query with RATION_IDLE_SECS=3"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn exclusive_post_drain_avoids_self_warning_and_submit_keeps_stdout_clean() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SpinnerGuard {
+        stop: Arc<AtomicBool>,
+        handles: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for SpinnerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let env = TestEnv::new("excl-load-warn");
+
+    assert!(env.run(&["-q", "--", "true"]).status.success());
+    let init_snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+    let cpu_total = init_snap["host_load"]["cpu_total"].as_u64().unwrap();
+    let threshold = (cpu_total as f64 * 0.25)
+        .min(4.0)
+        .max(cpu_total as f64 * 0.10);
+    let burner_threads = ((threshold.ceil() as usize) + 2)
+        .min(cpu_total as usize)
+        .max(1);
+
+    // Phase 1: An exclusive job that waited for a CPU-heavy `ration` job must not warn about that
+    // job's load.
+    let py_burner = r#"
+import os, sys
+stop_path, ready_path, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+pids = []
+for _ in range(n):
+    pid = os.fork()
+    if pid == 0:
+        x = 1
+        while not os.path.exists(stop_path):
+            for _ in range(50000):
+                x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        os._exit(0)
+    pids.append(pid)
+open(ready_path, "w").close()
+for pid in pids:
+    os.waitpid(pid, 0)
+"#;
+    let mut attempt = 0;
+    let mut warns_about_drained_job = |submit: bool| {
+        attempt += 1;
+        let ready = env.dir.join(format!("burner{attempt}.ready"));
+        let stop = env.dir.join(format!("burner{attempt}.stop"));
+        let burner = env.run(&[
+            "submit",
+            "-c",
+            "0",
+            "--json",
+            "--",
+            "python3",
+            "-c",
+            py_burner,
+            stop.to_str().unwrap(),
+            ready.to_str().unwrap(),
+            &burner_threads.to_string(),
+        ]);
+        assert!(burner.status.success());
+        wait_for_file(&ready, "CPU burner job never started");
+
+        let stderr = if submit {
+            let id =
+                job_id(&env.run(&["submit", "--exclusive", "--json", "--", "true"])).to_string();
+            std::fs::write(&stop, b"stop").unwrap();
+            assert!(env.run(&["wait", &id, "--timeout", "10"]).status.success());
+            env.run(&["logs", &id, "--stderr"]).stderr
+        } else {
+            let mut cmd = env.cmd();
+            cmd.args(["--exclusive", "--", "echo", "drained_ok"]);
+            let handle = thread::spawn(move || cmd.output().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap: Value =
+                    serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+                if snap["queued"].as_array().is_some_and(|q| !q.is_empty()) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "exclusive job never queued");
+                thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::write(&stop, b"stop").unwrap();
+            let out = handle.join().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "drained_ok");
+            out.stderr
+        };
+
+        let snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        let busy_after = snap["host_load"]["cpu_busy"].as_f64().unwrap();
+        let stderr = String::from_utf8_lossy(&stderr);
+        eprintln!("submit={submit} busy_after={busy_after:.2} threshold={threshold:.2}: {stderr}");
+        stderr.contains("is busy") && busy_after < threshold
+    };
+    // Tests running in parallel can make the host busy for a moment and cause a legitimate
+    // warning, so this fails only if every attempt warns.
+    for submit in [false, true] {
+        assert!(
+            (0..8).any(|_| !warns_about_drained_job(submit)),
+            "exclusive job always warned about the load of the job it waited for (submit={submit})"
+        );
+    }
+
+    // Phase 2: Spin external (non-ration) load so busy warnings trigger, and verify:
+    // - `submit --exclusive --id-only` keeps stdout a bare integer and logs the warning to job stderr
+    // - `submit --exclusive --json` keeps stdout valid JSON and logs the warning to job stderr
+    // - foreground `--exclusive` prints the warning to stderr, while `-q` suppresses it.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(burner_threads);
+    for _ in 0..burner_threads {
+        let flag = Arc::clone(&stop_flag);
+        handles.push(thread::spawn(move || {
+            let mut x: u64 = 1;
+            while !flag.load(Ordering::Relaxed) {
+                for _ in 0..10_000 {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                std::hint::black_box(x);
+            }
+        }));
+    }
+    let _spinner_guard = SpinnerGuard {
+        stop: stop_flag,
+        handles,
+    };
+
+    let ext_deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_busy = false;
+    while Instant::now() < ext_deadline {
+        let snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        if snap["host_load"]["cpu_busy"].as_f64().unwrap_or(0.0) >= threshold {
+            saw_busy = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let id_only = env.run(&["submit", "--exclusive", "--id-only", "--", "true"]);
+    assert!(
+        id_only.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&id_only.stderr)
+    );
+    let id_stdout = String::from_utf8_lossy(&id_only.stdout);
+    let parsed_id: u64 = id_stdout
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("--id-only stdout was not a bare integer ({e}): {id_stdout:?}"));
+    assert_eq!(
+        id_stdout.lines().count(),
+        1,
+        "--id-only stdout had extra lines: {id_stdout:?}"
+    );
+    assert!(
+        env.run(&["wait", &parsed_id.to_string(), "--timeout", "10"])
+            .status
+            .success()
+    );
+    if saw_busy {
+        let id_logs = env.run(&["logs", &parsed_id.to_string(), "--stderr"]);
+        assert!(id_logs.status.success());
+        let id_err = String::from_utf8_lossy(&id_logs.stderr);
+        assert!(
+            id_err.contains("[ration] warning:") && id_err.contains("is busy"),
+            "expected busy warning in job log for submit --id-only: stderr={id_err}"
+        );
+    }
+
+    let sub_json = env.run(&["submit", "--exclusive", "--json", "--", "true"]);
+    assert!(
+        sub_json.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&sub_json.stderr)
+    );
+    let sub_val: Value = serde_json::from_slice(&sub_json.stdout).unwrap_or_else(|e| {
+        panic!(
+            "submit --json stdout was not valid JSON ({e}): {:?}",
+            String::from_utf8_lossy(&sub_json.stdout)
+        )
+    });
+    let json_id = sub_val["job_id"].as_u64().unwrap();
+    assert!(
+        env.run(&["wait", &json_id.to_string(), "--timeout", "10"])
+            .status
+            .success()
+    );
+    if saw_busy {
+        let json_logs = env.run(&["logs", &json_id.to_string(), "--stderr"]);
+        assert!(json_logs.status.success());
+        let json_err = String::from_utf8_lossy(&json_logs.stderr);
+        assert!(
+            json_err.contains("[ration] warning:") && json_err.contains("is busy"),
+            "expected busy warning in job log for submit --json: stderr={json_err}"
+        );
+    }
+
+    let fg_warn = env.run(&["--exclusive", "--", "echo", "fg_warn_ok"]);
+    assert!(fg_warn.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&fg_warn.stdout).trim(),
+        "fg_warn_ok"
+    );
+    let fg_stderr = String::from_utf8_lossy(&fg_warn.stderr);
+    if saw_busy {
+        assert!(
+            fg_stderr.contains("[ration] warning:") && fg_stderr.contains("is busy"),
+            "expected busy warning on stderr for foreground --exclusive: stderr={fg_stderr}"
+        );
+    }
+
+    let fg_quiet = env.run(&["-q", "--exclusive", "--", "echo", "fg_quiet_ok"]);
+    assert!(fg_quiet.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&fg_quiet.stdout).trim(),
+        "fg_quiet_ok"
+    );
+    assert!(
+        !String::from_utf8_lossy(&fg_quiet.stderr).contains("[ration] warning:"),
+        "-q must suppress busy warning: stderr={}",
+        String::from_utf8_lossy(&fg_quiet.stderr)
+    );
+
+    // Phase 2b: A queued `submit --exclusive` (submitted behind a running job while external load
+    // is active) must NOT warn at submit time, and MUST prepend the busy warning to its stderr log
+    // once dispatched post-drain.
+    if saw_busy {
+        let q_hold = job_id(&env.run(&["submit", "-c", "1", "--json", "--", "/bin/sleep", "0.25"]));
+        let q_sub = env.run(&["submit", "--exclusive", "--id-only", "--", "echo", "QEX_OK"]);
+        assert!(q_sub.status.success());
+        assert!(
+            !String::from_utf8_lossy(&q_sub.stderr).contains("[ration] warning:"),
+            "queued submit --exclusive must not warn at submit time: stderr={}",
+            String::from_utf8_lossy(&q_sub.stderr)
+        );
+        let q_sub_id: u64 = String::from_utf8_lossy(&q_sub.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            env.run(&[
+                "wait",
+                &q_hold.to_string(),
+                &q_sub_id.to_string(),
+                "--timeout",
+                "10",
+            ])
+            .status
+            .success()
+        );
+        let q_logs = env.run(&["logs", &q_sub_id.to_string(), "--stderr"]);
+        assert!(q_logs.status.success());
+        let q_err = String::from_utf8_lossy(&q_logs.stderr);
+        assert!(
+            q_err.contains("[ration] warning:") && q_err.contains("is busy"),
+            "queued submit --exclusive must log post-drain busy warning to stderr: {q_err}"
+        );
+    }
+
+    // Phase 3: If external load is busy, verify a full, undrained stderr pipe can NEVER hang a
+    // foreground `--exclusive` warning (including when queued behind a predecessor) or monopolize
+    // the queue past subsequent jobs.
+    if saw_busy {
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rd_fd, wr_fd) = (fds[0], fds[1]);
+        unsafe {
+            let flags = libc::fcntl(wr_fd, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(wr_fd, libc::F_SETFL, flags | libc::O_NONBLOCK),
+                0
+            );
+            let fill = [b'x'; 4096];
+            loop {
+                let n = libc::write(wr_fd, fill.as_ptr().cast(), fill.len());
+                if n <= 0 {
+                    break;
+                }
+            }
+            assert_eq!(libc::fcntl(wr_fd, libc::F_SETFL, flags), 0);
+        }
+        // Keep `rd_file` open and completely undrained for the entire check.
+        let _rd_file = unsafe { std::fs::File::from_raw_fd(rd_fd) };
+        let wr_file = unsafe { std::fs::File::from_raw_fd(wr_fd) };
+
+        // Queue briefly behind a short predecessor so BOTH `Response::Queued` and the post-drain
+        // exclusive warning hit the full, undrained stderr pipe without hanging.
+        let _pre = job_id(&env.run(&["submit", "-c", "1", "--json", "--", "/bin/sleep", "0.15"]));
+        let start = Instant::now();
+        let blocked_out = env
+            .cmd()
+            .args([
+                "--exclusive",
+                "--time-limit",
+                "1",
+                "--",
+                "echo",
+                "UNBLOCKED_OK",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(wr_file))
+            .output()
+            .unwrap();
+        assert!(
+            blocked_out.status.success(),
+            "exclusive run with full undrained stderr pipe failed (code={:?}, elapsed={:?})",
+            blocked_out.status.code(),
+            start.elapsed()
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&blocked_out.stdout).trim(),
+            "UNBLOCKED_OK"
+        );
+
+        // Also verify `submit --exclusive --id-only` cannot hang on a full, undrained stderr pipe.
+        let mut sub_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(sub_fds.as_mut_ptr()) }, 0);
+        let (sub_rd, sub_wr) = (sub_fds[0], sub_fds[1]);
+        unsafe {
+            let flags = libc::fcntl(sub_wr, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(sub_wr, libc::F_SETFL, flags | libc::O_NONBLOCK),
+                0
+            );
+            let fill = [b'y'; 4096];
+            loop {
+                if libc::write(sub_wr, fill.as_ptr().cast(), fill.len()) <= 0 {
+                    break;
+                }
+            }
+            assert_eq!(libc::fcntl(sub_wr, libc::F_SETFL, flags), 0);
+        }
+        let _sub_rd_file = unsafe { std::fs::File::from_raw_fd(sub_rd) };
+        let sub_wr_file = unsafe { std::fs::File::from_raw_fd(sub_wr) };
+        let sub_blocked = env
+            .cmd()
+            .args(["submit", "--exclusive", "--id-only", "--", "true"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(sub_wr_file))
+            .output()
+            .unwrap();
+        assert!(
+            sub_blocked.status.success(),
+            "submit --exclusive with full stderr pipe failed (code={:?})",
+            sub_blocked.status.code()
+        );
+        let sub_blocked_id: u64 = String::from_utf8_lossy(&sub_blocked.stdout)
+            .trim()
+            .parse()
+            .expect("submit --id-only stdout must remain a bare integer");
+        assert!(
+            env.run(&["wait", &sub_blocked_id.to_string(), "--timeout", "10"])
+                .status
+                .success()
+        );
+
+        let followup = env.run(&["--max-wait", "1", "--", "echo", "FOLLOWUP_OK"]);
+        assert!(
+            followup.status.success(),
+            "follow-up job stalled after full-stderr exclusive run (code={:?}): stderr={}",
+            followup.status.code(),
+            String::from_utf8_lossy(&followup.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&followup.stdout).trim(),
+            "FOLLOWUP_OK"
+        );
+    }
+}
+
+#[test]
+fn exclusive_post_drain_sampling_does_not_consume_max_wait_or_time_limit() {
+    let env = TestEnv::new("excl-maxwait");
+    assert!(env.run(&["-q", "--", "true"]).status.success());
+
+    // Hold a shared lease blocked on stdin so closing stdin releases it within a few milliseconds.
+    let holder_ready = env.dir.join("holder.ready");
+    let mut holder = env
+        .cmd()
+        .args([
+            "-q",
+            "-c",
+            "1",
+            "--",
+            "python3",
+            "-c",
+            "import sys; open(sys.argv[1], 'w').close(); sys.stdin.read(1)",
+            holder_ready.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let holder_stdin = holder.stdin.take().unwrap();
+    wait_for_file(&holder_ready, "shared lease holder never started");
+
+    let start = Instant::now();
+    let mut excl_cmd = env.cmd();
+    excl_cmd.args(["--exclusive", "--max-wait", "2", "--", "echo", "spawned"]);
+    let excl_handle = thread::spawn(move || excl_cmd.output().unwrap());
+
+    // Wait until the exclusive job is queued, then release the holder ~1910ms after launch
+    // (< 100ms before the 2s `--max-wait` deadline). Because `Granted` is delivered before
+    // post-drain sampling, the job must execute and exit 0 rather than timing out with 124.
+    let q_deadline = Instant::now() + Duration::from_millis(1800);
+    loop {
+        let snap: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        if snap["queued"].as_array().is_some_and(|q| !q.is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < q_deadline, "exclusive job never queued");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let release_at = start + Duration::from_millis(1910);
+    if let Some(rem) = release_at.checked_duration_since(Instant::now()) {
+        thread::sleep(rem);
+    }
+    drop(holder_stdin);
+    assert!(holder.wait().unwrap().success());
+
+    let excl_out = excl_handle.join().unwrap();
+    assert!(
+        excl_out.status.success(),
+        "post-drain sampling consumed --max-wait budget (code={:?}): stderr={}",
+        excl_out.status.code(),
+        String::from_utf8_lossy(&excl_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&excl_out.stdout).trim(), "spawned");
+
+    // Verify the client-side 100ms busy sample does not consume `--time-limit 1` while status
+    // polling drives prompt daemon time-limit checks.
+    let mut tl_cmd = env.cmd();
+    tl_cmd.args([
+        "--exclusive",
+        "--time-limit",
+        "1",
+        "--",
+        "/bin/sleep",
+        "0.93",
+    ]);
+    let tl_handle = thread::spawn(move || tl_cmd.output().unwrap());
+    let poll_end = Instant::now() + Duration::from_millis(1300);
+    while Instant::now() < poll_end {
+        if tl_handle.is_finished() {
+            break;
+        }
+        let _ = env.run(&["status", "--json"]);
+        thread::sleep(Duration::from_millis(40));
+    }
+    let tl_out = tl_handle.join().unwrap();
+    assert!(
+        tl_out.status.success(),
+        "post-drain sampling consumed --time-limit budget (code={:?}): stderr={}",
+        tl_out.status.code(),
+        String::from_utf8_lossy(&tl_out.stderr)
+    );
+}

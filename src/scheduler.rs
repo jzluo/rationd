@@ -152,11 +152,13 @@ enum TeardownState {
 #[derive(Debug, Clone)]
 struct RunningJob {
     summary: JobSummary,
+    started_at_mono: Instant,
     client_pid: Option<u32>,
     client_start_time: Option<u64>,
     child_pgid: Option<u32>,
     child_sid: Option<u32>,
     deadline: Option<(u64, Instant)>,
+    awaiting_spawn: bool,
     cancel_reason: Option<String>,
     root_exited: bool,
     teardown: TeardownState,
@@ -334,6 +336,24 @@ impl Scheduler {
 
     pub fn allow_submit(&self) -> bool {
         self.allow_submit
+    }
+
+    /// Restart a running job's runtime clock once when its child process starts so pre-spawn
+    /// work (such as `--exclusive` load sampling) does not count against `--time-limit`.
+    pub fn mark_child_started(&mut self, job_id: JobId) {
+        if let Some(job) = self.running.get_mut(&job_id)
+            && job.awaiting_spawn
+        {
+            job.awaiting_spawn = false;
+            let now = Instant::now();
+            job.started_at_mono = now;
+            if let Some((limit_secs, _)) = job.deadline {
+                job.deadline = now
+                    .checked_add(Duration::from_secs(limit_secs))
+                    .map(|dl| (limit_secs, dl))
+                    .or(job.deadline);
+            }
+        }
     }
 
     pub fn state_seq(&self) -> u64 {
@@ -1043,8 +1063,9 @@ impl Scheduler {
         } else {
             (None, None)
         };
+        let started_at_mono = Instant::now();
         let deadline = waiter.time_limit_secs.and_then(|s| {
-            Instant::now()
+            started_at_mono
                 .checked_add(Duration::from_secs(s))
                 .map(|dl| (s, dl))
         });
@@ -1052,11 +1073,13 @@ impl Scheduler {
             id,
             RunningJob {
                 summary: waiter.summary,
+                started_at_mono,
                 client_pid,
                 client_start_time,
                 child_pgid: None,
                 child_sid: None,
                 deadline,
+                awaiting_spawn: true,
                 cancel_reason: None,
                 root_exited: false,
                 teardown: TeardownState::None,
@@ -1182,6 +1205,7 @@ impl Scheduler {
             job.cancel_reason.is_some() && job.teardown == TeardownState::None
         };
         self.state_seq = self.state_seq.wrapping_add(1);
+        self.mark_child_started(job_id);
         if start_teardown && let Some(target) = self.start_daemon_teardown(job_id) {
             effects.kill_targets.push(target);
         }
@@ -1371,6 +1395,9 @@ impl Scheduler {
             .running
             .iter()
             .filter_map(|(&id, job)| {
+                if job.summary.origin == JobOrigin::Managed && job.awaiting_spawn {
+                    return None;
+                }
                 let (secs, dl) = job.deadline?;
                 (now >= dl && job.cancel_reason.is_none()).then_some((id, secs))
             })
@@ -1602,6 +1629,7 @@ impl Scheduler {
             exclusive_active: self.exclusive_active,
             shared_qos: self.shared_qos,
             hardware: self.hardware.clone(),
+            host_load: None,
             running: self
                 .running
                 .values()
@@ -2730,6 +2758,63 @@ mod tests {
         assert!(late.effects.kill_targets.is_empty());
         assert_eq!(s.begin_shutdown().cancelled_submitted, 0);
         assert!(!s.has_active_teardowns());
+    }
+
+    #[test]
+    fn runtime_clock_restarts_once_when_child_registers() {
+        let mut s = mac_scheduler(8);
+        let mut spec = make_spec(Mode::Exclusive { cpus: None }, "excl-tl");
+        spec.time_limit_secs = Some(2);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let r = enq(&mut s, spec, tx);
+        assert!(r.granted_now);
+        assert!(s.running[&r.job_id].awaiting_spawn);
+        // Simulate 120ms spent in pre-spawn sampling before child registers.
+        let orig_dl = s.running[&r.job_id].deadline.unwrap().1;
+        s.running.get_mut(&r.job_id).unwrap().started_at_mono = Instant::now()
+            .checked_sub(Duration::from_millis(120))
+            .unwrap();
+        let _ = s.register_child_pgid(r.job_id, 4242, Some(1), Some(4242));
+        let restarted_dl = s.running[&r.job_id].deadline.unwrap().1;
+        assert!(
+            restarted_dl > orig_dl,
+            "expected deadline to restart on first child registration"
+        );
+        assert!(!s.running[&r.job_id].awaiting_spawn);
+
+        // Subsequent `mark_child_started` calls are no-ops (cannot repeatedly extend deadline).
+        std::thread::sleep(Duration::from_millis(20));
+        s.mark_child_started(r.job_id);
+        assert_eq!(s.running[&r.job_id].deadline.unwrap().1, restarted_dl);
+        s.finish(r.job_id, Some(0), None);
+    }
+
+    #[test]
+    fn managed_exclusive_pre_spawn_busy_check_is_exempt_from_early_expiry() {
+        let mut s = mac_scheduler(8);
+        let mut spec = make_spec(Mode::Exclusive { cpus: None }, "managed-ex");
+        spec.origin = JobOrigin::Managed;
+        spec.time_limit_secs = Some(1);
+        let r = s.enqueue(spec, None).unwrap();
+        assert!(r.granted_now);
+        let job = s.running.get_mut(&r.job_id).unwrap();
+        job.started_at_mono = Instant::now()
+            .checked_sub(Duration::from_millis(1050))
+            .unwrap();
+        job.deadline = Some((
+            1,
+            Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .unwrap(),
+        ));
+        // Before `register_child_pgid`, `cancel_expired` must NOT kill the unstarted exclusive job.
+        assert!(s.cancel_expired().is_empty());
+        assert!(s.is_running_active(r.job_id));
+        // `register_child_pgid` restarts the clock so the full `time_limit` runs.
+        let _ = s.register_child_pgid(r.job_id, 9001, Some(10), None);
+        let (_, dl) = s.running[&r.job_id].deadline.unwrap();
+        assert!(dl > Instant::now());
+        s.finish(r.job_id, Some(0), None);
     }
 
     #[test]

@@ -56,11 +56,11 @@ impl HardwareInfo {
         #[cfg(target_os = "macos")]
         let (p0_name, p0_cpus, p1_name, p1_cpus, numa_nodes, total_mem_mb) = (
             sysctl_string("hw.perflevel0.name"),
-            sysctl_int::<u32>("hw.perflevel0.physicalcpu"),
+            sysctl_u32("hw.perflevel0.physicalcpu"),
             sysctl_string("hw.perflevel1.name"),
-            sysctl_int::<u32>("hw.perflevel1.physicalcpu"),
+            sysctl_u32("hw.perflevel1.physicalcpu"),
             None,
-            sysctl_int::<u64>("hw.memsize").map(|b| b / (1024 * 1024)),
+            sysctl_u64("hw.memsize").map(|b| b / (1024 * 1024)),
         );
 
         #[cfg(target_os = "linux")]
@@ -95,24 +95,37 @@ impl HardwareInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_int<T: Default>(name: &str) -> Option<T> {
+pub(crate) fn sysctl_u32(name: &str) -> Option<u32> {
     let cname = CString::new(name).ok()?;
-    let mut val = T::default();
-    let mut size = std::mem::size_of::<T>();
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>();
     let rc = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),
-            (&mut val as *mut T).cast::<libc::c_void>(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
             &mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if rc == 0 && size == std::mem::size_of::<T>() {
-        Some(val)
-    } else {
-        None
-    }
+    (rc == 0 && size == std::mem::size_of::<u32>()).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
+    let cname = CString::new(name).ok()?;
+    let mut val = 0u64;
+    let mut size = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&mut val as *mut u64).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u64>()).then_some(val)
 }
 
 #[cfg(target_os = "macos")]
@@ -784,9 +797,8 @@ fn detect_linux_mem_mb() -> Option<u64> {
     })();
 
     let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    let cgroup_mb =
-        detect_cgroup_mem_limit_bytes(Path::new("/sys/fs/cgroup"), proc_cgroup.as_deref())
-            .map(|b| (b / (1024 * 1024)).max(1));
+    let cgroup_mb = detect_cgroup_mem_limit(Path::new("/sys/fs/cgroup"), proc_cgroup.as_deref())
+        .map(|(b, _)| (b / (1024 * 1024)).max(1));
 
     match (host_mb, cgroup_mb) {
         (Some(h), Some(c)) => Some(h.min(c)),
@@ -796,72 +808,69 @@ fn detect_linux_mem_mb() -> Option<u64> {
     }
 }
 
-/// Find the tightest cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit
-/// across this process's cgroup hierarchy, walking from its own cgroup up to `cgroup_root`.
+/// Return ancestor directories from `root/<rel>` up to `root` (inclusive), never escaping `root`.
+/// A container that mounts only its own cgroup at `root` finds its limits there, even when `rel`
+/// is a host path that does not exist inside the container.
 #[cfg(any(target_os = "linux", test))]
-fn detect_cgroup_mem_limit_bytes(
+fn cgroup_ancestor_dirs(root: &Path, rel: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let trimmed = rel.map(|r| r.trim_start_matches('/'));
+    let mut cur = match trimmed {
+        Some(r) if !r.is_empty() && !r.split('/').any(|c| c == "..") => root.join(r),
+        _ => root.to_path_buf(),
+    };
+    loop {
+        dirs.push(cur.clone());
+        if cur == root {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent.starts_with(root) => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    dirs
+}
+
+/// Return cgroup v2 directories from the leaf in `proc_self_cgroup` up to `cgroup_root`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn cgroup_v2_ancestors(
     cgroup_root: &Path,
     proc_self_cgroup: Option<&str>,
-) -> Option<u64> {
+) -> Vec<PathBuf> {
+    let rel = proc_self_cgroup.and_then(parse_cgroup_v2_path);
+    cgroup_ancestor_dirs(cgroup_root, rel.as_deref())
+}
+
+/// Find the tightest cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit across this
+/// process's cgroup hierarchy, along with the outermost directory that sets it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_cgroup_mem_limit(
+    cgroup_root: &Path,
+    proc_self_cgroup: Option<&str>,
+) -> Option<(u64, PathBuf)> {
     const SENTINEL: u64 = 1u64 << 60;
-    let parse_limit = |p: &Path| -> Option<u64> {
-        std::fs::read_to_string(p)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|&b| b > 0 && b < SENTINEL)
+    let tightest = |dirs: Vec<PathBuf>, file: &str| {
+        dirs.into_iter()
+            .rev()
+            .filter_map(|dir| {
+                let raw = std::fs::read_to_string(dir.join(file)).ok()?;
+                let limit = raw.trim().parse::<u64>().ok()?;
+                (limit > 0 && limit < SENTINEL).then_some((limit, dir))
+            })
+            .min_by_key(|(limit, _)| *limit)
     };
-
-    let mut min_limit: Option<u64> = None;
-    let update_min = |min_limit: &mut Option<u64>, val: Option<u64>| {
-        if let Some(v) = val {
-            *min_limit = Some(min_limit.map_or(v, |cur| cur.min(v)));
-        }
-    };
-
-    // Walk cgroup v2 unified hierarchy (`0::<rel_path>`) from leaf up to `cgroup_root`.
-    let v2_rel = proc_self_cgroup.and_then(parse_cgroup_v2_path);
-    let mut cur = match v2_rel.as_deref() {
-        Some(rel) if !rel.is_empty() => cgroup_root.join(rel),
-        _ => cgroup_root.to_path_buf(),
-    };
-    loop {
-        update_min(&mut min_limit, parse_limit(&cur.join("memory.max")));
-        if cur == cgroup_root {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) if parent.starts_with(cgroup_root) => cur = parent.to_path_buf(),
-            _ => break,
-        }
-    }
-
-    if min_limit.is_some() {
-        return min_limit;
-    }
-
-    // Fallback: cgroup v1 memory controller.
-    let v1_root = cgroup_root.join("memory");
-    let v1_rel = proc_self_cgroup.and_then(parse_cgroup_v1_memory_path);
-    let mut cur = match v1_rel.as_deref() {
-        Some(rel) if !rel.is_empty() => v1_root.join(rel),
-        _ => v1_root.clone(),
-    };
-    loop {
-        update_min(
-            &mut min_limit,
-            parse_limit(&cur.join("memory.limit_in_bytes")),
-        );
-        if cur == v1_root {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) if parent.starts_with(&v1_root) => cur = parent.to_path_buf(),
-            _ => break,
-        }
-    }
-    min_limit
+    tightest(
+        cgroup_v2_ancestors(cgroup_root, proc_self_cgroup),
+        "memory.max",
+    )
+    .or_else(|| {
+        let rel = proc_self_cgroup.and_then(parse_cgroup_v1_memory_path);
+        tightest(
+            cgroup_ancestor_dirs(&cgroup_root.join("memory"), rel.as_deref()),
+            "memory.limit_in_bytes",
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -879,9 +888,10 @@ fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<String> {
 fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<String> {
     for line in proc_self_cgroup.lines() {
         let mut parts = line.splitn(3, ':');
-        let _id = parts.next()?;
-        let controllers = parts.next()?;
-        let path = parts.next()?;
+        let (Some(_id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
         if controllers.split(',').any(|c| c == "memory") {
             return Some(path.trim().trim_start_matches('/').to_string());
         }
@@ -2287,6 +2297,7 @@ mod tests {
 
     #[test]
     fn detects_tightest_nested_cgroup_v2_and_v1_memory_limits() {
+        let mem_limit = |root: &Path, cgroup| detect_cgroup_mem_limit(root, cgroup).map(|(b, _)| b);
         let root = std::env::temp_dir().join(format!("rationd-cgroup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
@@ -2300,7 +2311,7 @@ mod tests {
         .unwrap();
         std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(
+            mem_limit(
                 &root,
                 Some("0::/user.slice/user-1000.slice/session-1.scope\n")
             ),
@@ -2310,7 +2321,7 @@ mod tests {
         // Tighter leaf limit wins over ancestor limit.
         std::fs::write(leaf.join("memory.max"), "2147483648\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(
+            mem_limit(
                 &root,
                 Some("0::/user.slice/user-1000.slice/session-1.scope\n")
             ),
@@ -2323,7 +2334,7 @@ mod tests {
         std::fs::create_dir_all(&v1_leaf).unwrap();
         std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "4294967296\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(&v1_root, Some("4:memory:/kubepods/pod1\n")),
+            mem_limit(&v1_root, Some("4:memory:/kubepods/pod1\n")),
             Some(4_294_967_296)
         );
 
@@ -2524,8 +2535,19 @@ mod tests {
 
     #[test]
     fn write_fd_bounded_does_not_stall_on_stream_socket() {
-        // `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
-        // `SO_SNDLOWAT=1` and only 1 byte free.
+        // 1. Cgroup paths are walked from leaf to root.
+        let dirs = cgroup_ancestor_dirs(Path::new("/sys/fs/cgroup"), Some("/user.slice/app"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/sys/fs/cgroup/user.slice/app"),
+                PathBuf::from("/sys/fs/cgroup/user.slice"),
+                PathBuf::from("/sys/fs/cgroup"),
+            ]
+        );
+
+        // 2. `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
+        //    `SO_SNDLOWAT=1` and only 1 byte free.
         use std::io::{Read, Write};
         let (mut sock_w, mut sock_r) = std::os::unix::net::UnixStream::pair().unwrap();
         sock_w.set_nonblocking(true).unwrap();

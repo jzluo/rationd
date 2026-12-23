@@ -1,6 +1,6 @@
 use crate::config::format_mem_mb;
 use crate::cpuset;
-use crate::protocol::{JobId, JobState, JobSummary, StatusSnapshot};
+use crate::protocol::{JobId, JobState, JobSummary, LoadScope, StatusSnapshot};
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 
@@ -271,6 +271,36 @@ fn render_header(out: &mut String, host: &str, snap: &StatusSnapshot, opts: Rend
         }
     }
     write_line(out, &summary, opts);
+
+    if let Some(load) = snap.host_load.as_ref() {
+        let prefix = match load.scope {
+            LoadScope::Container => "container load:",
+            LoadScope::Host => "host load:",
+        };
+        let cpu_busy = if load.cpu_busy.is_finite() && load.cpu_busy > 0.0 {
+            load.cpu_busy
+        } else {
+            0.0
+        };
+        let cpu_str = format!("{cpu_busy:.1}");
+        let mut line = format!("  {prefix} {cpu_str}/{} CPUs", load.cpu_total);
+        if let (Some(pb), Some(pt)) = (load.pool_cpu_busy, load.pool_cpu_total) {
+            let pb = if pb.is_finite() && pb > 0.0 { pb } else { 0.0 };
+            let pb_str = format!("{pb:.1}");
+            if pt != load.cpu_total || pb_str != cpu_str {
+                line.push_str(&format!(" (pool {pb_str}/{pt})"));
+            }
+        }
+        if let (Some(used), Some(total)) = (load.mem_used_mb, load.mem_total_mb) {
+            let used_str = if used == 0 {
+                "0".to_string()
+            } else {
+                format_mem_mb(used)
+            };
+            line.push_str(&format!(", {used_str}/{} RAM", format_mem_mb(total)));
+        }
+        write_line(out, &[Cell::styled(line, DIM)], opts);
+    }
 
     let hw = &snap.hardware;
     let cpus = match (
@@ -786,7 +816,7 @@ fn write_line(out: &mut String, spans: &[Cell], opts: RenderOpts) {
 mod tests {
     use super::*;
     use crate::config::ResolvedQos;
-    use crate::protocol::{JobOrigin, Mode};
+    use crate::protocol::{HostLoad, JobOrigin, Mode};
     use crate::sys::HardwareInfo;
 
     fn sample_job(id: JobId, state: JobState, label: &str) -> JobSummary {
@@ -884,6 +914,7 @@ mod tests {
                 allowed_cpus_list: None,
                 total_mem_mb: Some(1_547_289),
             },
+            host_load: None,
             running: vec![r1, r2],
             queued: vec![q1, q2],
             recent: vec![h1, h2, h3],
@@ -1055,5 +1086,221 @@ esx2  active  CPU 64/64  mem 192G/1511G  2 running, 2 queued
         let plain = format_watch_frame(frame, 1.0, None, false);
         assert!(!plain.contains('\x1b'));
         assert_eq!(plain, format!("{frame}\n"));
+    }
+
+    #[test]
+    fn renders_host_and_container_load_compactly_across_widths() {
+        // 1. v0.2.0 compatibility (`host_load: None`): header has exactly 2 lines and no load line.
+        let mut base = sample_snapshot();
+        base.running.clear();
+        base.queued.clear();
+        base.recent.clear();
+        base.host_load = None;
+        let mut none_out = String::new();
+        render_status(
+            &mut none_out,
+            "v020",
+            &base,
+            10_000,
+            RenderOpts {
+                width: Some(80),
+                color: false,
+            },
+        );
+        assert_eq!(none_out.lines().count(), 2, "out:\n{none_out}");
+        assert!(!none_out.contains("host load:"));
+        assert!(!none_out.contains("container load:"));
+
+        // 2. Host-only 4-core laptop.
+        let mut laptop = base.clone();
+        laptop.max_cpus = 4;
+        laptop.used_cpus = 1;
+        laptop.max_mem_mb = Some(16 * 1024);
+        laptop.used_mem_mb = 0;
+        laptop.cpu_pool = None;
+        laptop.hardware.total_cpus = 4;
+        laptop.hardware.numa_nodes = None;
+        laptop.hardware.total_mem_mb = Some(16 * 1024);
+        laptop.host_load = Some(HostLoad {
+            cpu_busy: 1.4,
+            cpu_total: 4,
+            pool_cpu_busy: None,
+            pool_cpu_total: None,
+            mem_used_mb: Some(6 * 1024),
+            mem_total_mb: Some(16 * 1024),
+            scope: LoadScope::Host,
+        });
+
+        // 3. 256-core 1.5T server with cpu_pool.
+        let mut server = base.clone();
+        server.host_load = Some(HostLoad {
+            cpu_busy: 42.3,
+            cpu_total: 256,
+            pool_cpu_busy: Some(12.1),
+            pool_cpu_total: Some(64),
+            mem_used_mb: Some(180 * 1024),
+            mem_total_mb: Some(1_547_289),
+            scope: LoadScope::Host,
+        });
+
+        // 4. Container scope (cgroup quota + memory limit).
+        let mut container = laptop.clone();
+        container.host_load = Some(HostLoad {
+            cpu_busy: 2.1,
+            cpu_total: 4,
+            pool_cpu_busy: None,
+            pool_cpu_total: None,
+            mem_used_mb: Some(2 * 1024),
+            mem_total_mb: Some(8 * 1024),
+            scope: LoadScope::Container,
+        });
+
+        let cases = [
+            ("laptop", &laptop, "  host load: 1.4/4 CPUs, 6G/16G RAM"),
+            (
+                "esx2",
+                &server,
+                "  host load: 42.3/256 CPUs (pool 12.1/64), 180G/1511G RAM",
+            ),
+            (
+                "pod1",
+                &container,
+                "  container load: 2.1/4 CPUs, 2G/8G RAM",
+            ),
+        ];
+
+        for (host, snap, expected_load_line) in cases {
+            for width in [50, 80, 120] {
+                let mut plain = String::new();
+                render_status(
+                    &mut plain,
+                    host,
+                    snap,
+                    10_000,
+                    RenderOpts {
+                        width: Some(width),
+                        color: false,
+                    },
+                );
+                let lines: Vec<&str> = plain.lines().collect();
+                assert_eq!(lines.len(), 3, "host={host} width={width}:\n{plain}");
+                for line in &lines {
+                    assert!(
+                        display_width(line) <= width,
+                        "host={host} width={width} exceeded ({}): {line}",
+                        display_width(line)
+                    );
+                }
+                if width >= 80 {
+                    assert_eq!(
+                        lines[1], expected_load_line,
+                        "host={host} width={width} truncated load line"
+                    );
+                }
+
+                let mut colored = String::new();
+                render_status(
+                    &mut colored,
+                    host,
+                    snap,
+                    10_000,
+                    RenderOpts {
+                        width: Some(width),
+                        color: true,
+                    },
+                );
+                let colored_lines: Vec<&str> = colored.lines().collect();
+                assert!(
+                    colored_lines[1].starts_with(DIM),
+                    "host={host} load line should be DIM: {:?}",
+                    colored_lines[1]
+                );
+                let stripped = colored_lines
+                    .iter()
+                    .map(|l| strip_sgr(l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                assert_eq!(stripped, plain, "host={host} width={width}");
+            }
+        }
+
+        // 5. Full-host `cpu_pool` omits redundant `(pool X/Y)` when equal to host load.
+        let mut full_pool = server.clone();
+        full_pool.cpu_pool = Some("0-63".into());
+        full_pool.host_load = Some(HostLoad {
+            cpu_busy: 12.1,
+            cpu_total: 64,
+            pool_cpu_busy: Some(12.1),
+            pool_cpu_total: Some(64),
+            mem_used_mb: Some(64 * 1024),
+            mem_total_mb: Some(256 * 1024),
+            scope: LoadScope::Host,
+        });
+        let mut full_out = String::new();
+        render_status(
+            &mut full_out,
+            "full-box",
+            &full_pool,
+            10_000,
+            RenderOpts {
+                width: Some(120),
+                color: false,
+            },
+        );
+        assert!(
+            full_out.contains("  host load: 12.1/64 CPUs, 64G/256G RAM\n"),
+            "redundant pool suffix should be omitted:\n{full_out}"
+        );
+        assert!(
+            full_out.contains("pool 0-63,"),
+            "expected pool spec on hardware line:\n{full_out}"
+        );
+
+        // 6. Banker's-rounding tie consistency: 1.24 and 1.25 both format as "1.2" (omit pool),
+        // while 1.25 ("1.2") and 1.26 ("1.3") differ (must keep pool).
+        let mut tie_same = full_pool.clone();
+        tie_same.host_load = Some(HostLoad {
+            cpu_busy: 1.25,
+            cpu_total: 4,
+            pool_cpu_busy: Some(1.24),
+            pool_cpu_total: Some(4),
+            mem_used_mb: None,
+            mem_total_mb: None,
+            scope: LoadScope::Host,
+        });
+        let mut tie_same_out = String::new();
+        render_status(
+            &mut tie_same_out,
+            "tie-same",
+            &tie_same,
+            10_000,
+            RenderOpts {
+                width: Some(120),
+                color: false,
+            },
+        );
+        assert!(
+            tie_same_out.contains("  host load: 1.2/4 CPUs\n"),
+            "identical formatted tenths must omit redundant pool:\n{tie_same_out}"
+        );
+
+        let mut tie_diff = tie_same;
+        tie_diff.host_load.as_mut().unwrap().pool_cpu_busy = Some(1.26);
+        let mut tie_diff_out = String::new();
+        render_status(
+            &mut tie_diff_out,
+            "tie-diff",
+            &tie_diff,
+            10_000,
+            RenderOpts {
+                width: Some(120),
+                color: false,
+            },
+        );
+        assert!(
+            tie_diff_out.contains("  host load: 1.2/4 CPUs (pool 1.3/4)\n"),
+            "distinct formatted tenths must show pool:\n{tie_diff_out}"
+        );
     }
 }

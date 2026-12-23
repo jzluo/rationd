@@ -374,7 +374,8 @@ fn with_admin_token(cfg: &EffectiveConfig, req: &Request) -> Request {
 }
 
 /// Return local daemon status without auto-starting a daemon. When no daemon is running,
-/// returns an offline snapshot with `daemon_pid == 0` and read-only persisted recent history.
+/// returns an offline snapshot with `daemon_pid == 0`, live `host_load`, and read-only recent
+/// history.
 pub fn status_local_no_autostart(
     cfg: &EffectiveConfig,
     timeout: Option<Duration>,
@@ -389,29 +390,33 @@ pub fn status_local_no_autostart(
         Some(Response::Status(snap)) => Ok(snap),
         Some(Response::Error { message }) => Err(message),
         Some(_) => Err("unexpected response from daemon".to_string()),
-        None => Ok(StatusSnapshot {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            daemon_pid: 0,
-            hostname: sys::hostname(),
-            home: Some(config::home_dir().display().to_string()),
-            allow_submit: cfg.allow_submit,
-            paused: false,
-            uptime_secs: 0,
-            idle_secs: cfg.idle_secs,
-            max_cpus: cfg.max_cpus,
-            default_cpus: cfg.default_cpus,
-            used_cpus: 0,
-            max_mem_mb: cfg.max_mem_mb,
-            used_mem_mb: 0,
-            cpu_pool: cfg.cpu_pool_spec.clone(),
-            held_locks: Vec::new(),
-            exclusive_active: None,
-            shared_qos: cfg.shared_qos,
-            hardware: cfg.hardware.clone(),
-            running: Vec::new(),
-            queued: Vec::new(),
-            recent: crate::daemon::load_recent_readonly(&cfg.logs_dir),
-        }),
+        None => {
+            let host_load = crate::load::sample_host_load(&cfg.cpu_pool_ids);
+            Ok(StatusSnapshot {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                daemon_pid: 0,
+                hostname: sys::hostname(),
+                home: Some(config::home_dir().display().to_string()),
+                allow_submit: cfg.allow_submit,
+                paused: false,
+                uptime_secs: 0,
+                idle_secs: cfg.idle_secs,
+                max_cpus: cfg.max_cpus,
+                default_cpus: cfg.default_cpus,
+                used_cpus: 0,
+                max_mem_mb: cfg.max_mem_mb,
+                used_mem_mb: 0,
+                cpu_pool: cfg.cpu_pool_spec.clone(),
+                held_locks: Vec::new(),
+                exclusive_active: None,
+                shared_qos: cfg.shared_qos,
+                hardware: cfg.hardware.clone(),
+                host_load,
+                running: Vec::new(),
+                queued: Vec::new(),
+                recent: crate::daemon::load_recent_readonly(&cfg.logs_dir),
+            })
+        }
     }
 }
 
@@ -1729,7 +1734,8 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         );
     }
 
-    // Check the lease socket right before spawn so a cancel after grant aborts cleanly.
+    // Check for cancellation before exclusive load sampling so a cancelled lease aborts
+    // immediately.
     if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
         return Ok(130);
     }
@@ -1749,6 +1755,23 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     } else {
         assigned_cpus
     };
+
+    if !opts.quiet && opts.mode.is_exclusive() {
+        let warning = crate::load::sample_host_load(&assigned_cpus)
+            .as_ref()
+            .and_then(crate::load::external_busy_warning);
+        if let Some(w) = warning {
+            sys::write_stderr_best_effort(
+                &format!("[ration] warning: {w}\n"),
+                Some(stream.as_raw_fd()),
+            );
+        }
+    }
+
+    // Re-check cancellation after sampling so a cancel arriving during the sample aborts cleanly.
+    if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+        return Ok(130);
+    }
 
     let spec = SpawnSpec {
         job_id: Some(job_id),

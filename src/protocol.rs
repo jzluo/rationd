@@ -185,6 +185,30 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadScope {
+    #[default]
+    Host,
+    Container,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostLoad {
+    pub cpu_busy: f32,
+    pub cpu_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_cpu_busy: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_cpu_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_total_mb: Option<u64>,
+    #[serde(default)]
+    pub scope: LoadScope,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub version: String,
@@ -210,6 +234,8 @@ pub struct StatusSnapshot {
     pub exclusive_active: Option<JobId>,
     pub shared_qos: ResolvedQos,
     pub hardware: HardwareInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_load: Option<HostLoad>,
     pub running: Vec<JobSummary>,
     pub queued: Vec<JobSummary>,
     pub recent: Vec<JobSummary>,
@@ -464,7 +490,7 @@ pub enum Response {
 
 #[cfg(test)]
 mod tests {
-    use super::Request;
+    use super::{HostLoad, LoadScope, Request, Response};
 
     #[test]
     fn requests_keep_their_wire_format_and_reject_unknown_fields() {
@@ -481,5 +507,42 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn host_load_and_optional_response_fields_round_trip() {
+        // Forward compatibility: unknown future fields in Response are ignored.
+        let future_granted =
+            r#"{"type":"granted","job_id":8,"effective_cpus":2,"qos":"none","future_field":true}"#;
+        assert!(serde_json::from_str::<Response>(future_granted).is_ok());
+
+        // HostLoad defaults `scope` to Host and omits `None` optional fields.
+        let minimal_load: HostLoad =
+            serde_json::from_str(r#"{"cpu_busy":3.25,"cpu_total":16}"#).unwrap();
+        assert_eq!(minimal_load.scope, LoadScope::Host);
+        assert!(minimal_load.pool_cpu_busy.is_none());
+        assert!(minimal_load.pool_cpu_total.is_none());
+        assert!(minimal_load.mem_used_mb.is_none());
+        assert!(minimal_load.mem_total_mb.is_none());
+        let minimal_load_val = serde_json::to_value(&minimal_load).unwrap();
+        assert!(minimal_load_val.get("pool_cpu_busy").is_none());
+        assert!(minimal_load_val.get("pool_cpu_total").is_none());
+        assert!(minimal_load_val.get("mem_used_mb").is_none());
+        assert!(minimal_load_val.get("mem_total_mb").is_none());
+        assert_eq!(minimal_load_val["scope"], "host");
+
+        let full_load = HostLoad {
+            cpu_busy: 12.5,
+            cpu_total: 64,
+            pool_cpu_busy: Some(4.25),
+            pool_cpu_total: Some(16),
+            mem_used_mb: Some(32768),
+            mem_total_mb: Some(131072),
+            scope: LoadScope::Container,
+        };
+        let encoded = serde_json::to_string(&full_load).unwrap();
+        let decoded: HostLoad = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full_load);
+        assert!(encoded.contains(r#""scope":"container""#));
     }
 }
