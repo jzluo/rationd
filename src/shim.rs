@@ -124,7 +124,7 @@ pub fn run_cargo_shim(raw_args: &[OsString]) -> i32 {
 
     match client::run_local_foreground(&cfg, &opts) {
         Ok(code) => code,
-        Err(e) if mode.is_exclusive() => {
+        Err(e) if mode.is_exclusive() || !cfg.config_errors.is_empty() => {
             eprintln!("[ration] error: {e}");
             1
         }

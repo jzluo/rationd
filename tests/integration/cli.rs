@@ -532,18 +532,20 @@ fn cli_config_preflight_relative_cwd_and_shim_status_fixes() {
         "stderr={}",
         String::from_utf8_lossy(&remote_bad.stderr)
     );
-    // Malformed config must also refuse to start a daemon.
+    // Malformed config must fail closed for both shared and exclusive runs (never falling back).
     assert!(env.run(&["daemon", "stop"]).status.success());
-    let start_bad = env.run(&["--exclusive", "--", "true"]);
-    assert!(
-        !start_bad.status.success(),
-        "daemon start must fail on malformed config.json"
-    );
-    assert!(
-        String::from_utf8_lossy(&start_bad.stderr).contains("invalid configuration"),
-        "stderr={}",
-        String::from_utf8_lossy(&start_bad.stderr)
-    );
+    for args in [&["--", "true"][..], &["--exclusive", "--", "true"][..]] {
+        let start_bad = env.run(args);
+        assert!(
+            !start_bad.status.success(),
+            "run {args:?} must fail closed on malformed config.json"
+        );
+        let err = String::from_utf8_lossy(&start_bad.stderr);
+        assert!(
+            err.contains("invalid configuration") && !err.contains("running without scheduling"),
+            "args={args:?} stderr={err}"
+        );
+    }
     let _ = std::fs::remove_file(env.dir.join("config.json"));
 
     // 3. `ration --exclusive -- ./built_bin` skips preflight so it waits for an active build creating `./built_bin`.

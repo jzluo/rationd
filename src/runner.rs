@@ -28,6 +28,7 @@ pub const THREAD_ENV_VARS: &[&str] = &[
 
 pub struct SpawnSpec<'a> {
     pub job_id: Option<JobId>,
+    pub daemon_socket: Option<&'a Path>,
     pub mode: Mode,
     pub effective_cpus: u32,
     pub explicit_cpu_cap: bool,
@@ -45,11 +46,27 @@ pub struct SpawnSpec<'a> {
 
 pub fn collect_process_env() -> BTreeMap<String, String> {
     // Drop inherited thread caps when submitting from inside another job so the new job's
-    // own CPU budget applies instead of clamping to the parent's cap.
+    // CPU budget applies instead of clamping to the parent's cap. Also strip
+    // `RATION_JOB_SOCKET` and absolutize relative coordination paths against the submitter's cwd.
     let strip_thread_caps = config::env_is_truthy("RATION_HELD");
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| !strip_thread_caps || !THREAD_ENV_VARS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            k.as_str() != "RATION_JOB_SOCKET"
+                && (!strip_thread_caps || !THREAD_ENV_VARS.contains(&k.as_str()))
+        })
+        .map(|(k, v)| {
+            if COORDINATION_PATH_ENV_VARS.contains(&k.as_str())
+                && !v.trim().is_empty()
+                && Path::new(v.trim()).is_relative()
+            {
+                let abs = config::absolutize_path(PathBuf::from(v.trim()));
+                if let Some(s) = abs.to_str() {
+                    return (k, s.to_string());
+                }
+            }
+            (k, v)
+        })
         .collect()
 }
 
@@ -85,16 +102,24 @@ pub fn resolve_submit_cwd(raw: Option<&str>) -> Result<String, String> {
     }
 }
 
+fn effective_path_env(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> Option<OsString> {
+    set_env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| match env {
+            Some(e) => e.get("PATH").map(OsString::from),
+            None => std::env::var_os("PATH"),
+        })
+}
+
 fn resolve_bash(
     env: Option<&BTreeMap<String, String>>,
     set_env: &BTreeMap<String, String>,
 ) -> String {
-    let path_val = set_env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| env.and_then(|e| e.get("PATH").map(OsString::from)))
-        .or_else(|| std::env::var_os("PATH"));
-    if let Some(paths) = path_val {
+    if let Some(paths) = effective_path_env(env, set_env) {
         for dir in std::env::split_paths(&paths) {
             if dir.as_os_str().is_empty() {
                 continue;
@@ -240,11 +265,7 @@ pub fn command_exists(prog: &str, cwd: Option<&Path>, set_env: &BTreeMap<String,
         return sys::is_executable(&cand);
     }
 
-    let path_val = set_env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    let path_val = match path_val {
+    let path_val = match effective_path_env(None, set_env) {
         Some(v) if v.is_empty() => return false,
         Some(v) => v,
         None => OsString::from("/usr/bin:/bin"),
@@ -318,10 +339,21 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     // Never leak internal control vars or stale parent job vars into child commands.
     cmd.env_remove("RATION_SHIM_PID");
     cmd.env_remove("RATION_SHIM_DEPTH");
+    cmd.env_remove("RATION_JOB_SOCKET");
     cmd.env_remove("RATION_CPU_LIST");
     cmd.env_remove("RATION_MEM_MB");
     cmd.env_remove("RATION_BYPASS");
     cmd.env_remove("RATION_REMOTE_HOST");
+
+    // When launching an independent foreground job from inside an outer `ration` job (e.g.
+    // targeting a separate daemon or after stale `RATION_HELD`), drop inherited thread caps so
+    // the new job's CPU budget applies instead of clamping to the parent job's cap.
+    let strip_inherited_thread_caps = spec.env.is_none() && config::env_is_truthy("RATION_HELD");
+    if strip_inherited_thread_caps {
+        for &var in THREAD_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
 
     apply_cwd_and_coordination_paths(&mut cmd, spec.cwd, spec.env, spec.set_env)?;
     cmd.envs(spec.set_env);
@@ -329,6 +361,9 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     if let Some(job_id) = spec.job_id {
         cmd.env("RATION_HELD", "1");
         cmd.env("RATION_JOB_ID", job_id.to_string());
+        if let Some(sock) = spec.daemon_socket {
+            cmd.env("RATION_JOB_SOCKET", sock);
+        }
     } else {
         cmd.env_remove("RATION_HELD");
         cmd.env_remove("RATION_JOB_ID");
@@ -374,6 +409,7 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
             }
             let existing = match spec.env {
                 Some(env) => env.get(var).cloned(),
+                None if strip_inherited_thread_caps => None,
                 None => std::env::var(var).ok(),
             };
             let target = existing

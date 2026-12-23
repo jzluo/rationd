@@ -961,7 +961,7 @@ fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<String> {
 
 pub fn configure_detached_daemon(cmd: &mut Command) {
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -1726,32 +1726,73 @@ pub fn shutdown_signal() -> Option<i32> {
     (sig != 0).then_some(sig)
 }
 
-/// Write `buf` to stdout in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
-/// so a full pipe cannot hang shutdown. When `interruptible` is `true`, returns
-/// `ErrorKind::Interrupted` on a shutdown signal; otherwise gives up after 100ms total so
-/// terminal teardown cannot stall on a paused TTY.
-pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<()> {
+/// Write `buf` to `fd` in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
+/// so a full pipe cannot hang indefinitely. When `interruptible` is `true`, returns
+/// `ErrorKind::Interrupted` on a shutdown signal. When `cancel_fd` is `Some`, also watches it for
+/// `POLLIN | POLLHUP | POLLERR | POLLNVAL` and aborts with `ErrorKind::Interrupted` if it fires.
+fn write_fd_bounded(
+    fd: libc::c_int,
+    mut buf: &[u8],
+    timeout: Option<Duration>,
+    interruptible: bool,
+    cancel_fd: Option<libc::c_int>,
+) -> io::Result<()> {
     const CHUNK: usize = 512;
-    let deadline = (!interruptible).then(|| Instant::now() + Duration::from_millis(100));
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let is_socket =
+        unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK;
+    #[cfg(not(target_os = "linux"))]
+    let socket_chunk = if is_socket {
+        // macOS XNU ignores `MSG_DONTWAIT` on `AF_UNIX` stream sockets, so cap each `POLLOUT`-gated
+        // write to `SO_SNDLOWAT` (falling back to 1 byte), which `poll(POLLOUT)` guarantees is
+        // available.
+        let mut lowat: libc::c_int = 1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDLOWAT,
+                (&mut lowat as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 && lowat > 0 {
+            CHUNK.min(lowat as usize)
+        } else {
+            1
+        }
+    } else {
+        CHUNK
+    };
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     while !buf.is_empty() {
         if interruptible && shutdown_signal_received() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         let poll_ms = match deadline {
             Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                Some(rem) => (rem.as_millis() as libc::c_int).max(1),
+                Some(rem) => (rem.as_millis().min(50) as libc::c_int).max(1),
                 None => return Err(io::Error::from(io::ErrorKind::TimedOut)),
             },
             None => 50,
         };
-        let mut pfd = libc::pollfd {
-            fd: libc::STDOUT_FILENO,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let prc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if cancel_fd.is_some() { 2 } else { 1 };
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
         if prc == 0 {
-            if !interruptible {
+            if deadline.is_some() {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
             continue;
@@ -1763,27 +1804,95 @@ pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<(
             }
             return Err(err);
         }
+        if nfds == 2
+            && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        if (pfds[0].revents & (libc::POLLOUT | libc::POLLNVAL)) == 0 {
+            continue;
+        }
         // macOS returns POLLNVAL for `/dev/null`, so fall through to `write(2)`, which succeeds
-        // immediately on `/dev/null` and returns `EBADF` on a closed fd.
-        let n = buf.len().min(CHUNK);
-        let rc =
-            unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast::<libc::c_void>(), n) };
+        // immediately on `/dev/null` and returns `EBADF` on a closed fd. On Linux sockets, use
+        // `send(..., MSG_DONTWAIT | MSG_NOSIGNAL)` so a stream socket with `SO_SNDLOWAT=1` and
+        // fewer than `n` bytes free (or a concurrent writer) cannot block, without changing
+        // `O_NONBLOCK`.
+        // On macOS sockets, `socket_chunk` is capped to `SO_SNDLOWAT`.
+        #[cfg(target_os = "linux")]
+        let (n, rc) = {
+            let n = buf.len().min(CHUNK);
+            let rc = if is_socket {
+                unsafe {
+                    libc::send(
+                        fd,
+                        buf.as_ptr().cast::<libc::c_void>(),
+                        n,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                }
+            } else {
+                unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), n) }
+            };
+            (n, rc)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (_n, rc) = {
+            let n = buf.len().min(if is_socket { socket_chunk } else { CHUNK });
+            let rc = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), n) };
+            (n, rc)
+        };
+        #[cfg(target_os = "linux")]
+        let _ = n;
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
             return Err(err);
         }
         if rc == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "stdout write returned 0",
+                "fd write returned 0",
             ));
         }
         buf = &buf[rc as usize..];
     }
     Ok(())
+}
+
+/// Write `buf` to stdout in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
+/// so a full pipe cannot hang shutdown. When `interruptible` is `true`, returns
+/// `ErrorKind::Interrupted` on a shutdown signal; otherwise gives up after 100ms total so
+/// terminal teardown cannot stall on a paused TTY.
+pub fn write_stdout_bounded(buf: &[u8], interruptible: bool) -> io::Result<()> {
+    write_fd_bounded(
+        libc::STDOUT_FILENO,
+        buf,
+        (!interruptible).then_some(Duration::from_millis(100)),
+        interruptible,
+        None,
+    )
+}
+
+/// Best-effort bounded write to stderr (50ms timeout) so advisory warnings or cancellation
+/// diagnostics while holding a foreground lease can never hang on a full, undrained stderr pipe.
+/// Returns immediately if `cancel_fd` becomes readable or closed while waiting for pipe space.
+pub fn write_stderr_best_effort(msg: &str, cancel_fd: Option<libc::c_int>) {
+    let _ = write_fd_bounded(
+        libc::STDERR_FILENO,
+        msg.as_bytes(),
+        Some(Duration::from_millis(50)),
+        false,
+        cancel_fd,
+    );
 }
 
 /// Ignore Ctrl-Z (SIGTSTP), which would return to the shell with watch mode's terminal state
@@ -2601,6 +2710,49 @@ mod tests {
         let (set, added) = cpu_set_from_ids(&ids);
         assert_eq!(added, ids.len());
         assert_eq!(cpu_set_to_ids(&set), ids);
+    }
+
+    #[test]
+    fn write_fd_bounded_does_not_stall_on_stream_socket() {
+        // `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
+        // `SO_SNDLOWAT=1` and only 1 byte free.
+        use std::io::{Read, Write};
+        let (mut sock_w, mut sock_r) = std::os::unix::net::UnixStream::pair().unwrap();
+        sock_w.set_nonblocking(true).unwrap();
+        let chunk = [b'x'; 4096];
+        while sock_w.write(&chunk).is_ok() {}
+        while sock_w.write(b"x").is_ok() {}
+        let mut one = [0u8; 1];
+        sock_r.read_exact(&mut one).unwrap();
+        sock_w.set_nonblocking(false).unwrap();
+        let wfd = sock_w.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        {
+            let lowat: libc::c_int = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    wfd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDLOWAT,
+                    (&lowat as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+        }
+        let t0 = Instant::now();
+        let _ = write_fd_bounded(
+            wfd,
+            b"[ration] warning: stderr test\n",
+            Some(Duration::from_millis(50)),
+            false,
+            None,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "write_fd_bounded stalled on stream socket with 1 byte free: {:?}",
+            t0.elapsed()
+        );
     }
 
     #[cfg(target_os = "macos")]

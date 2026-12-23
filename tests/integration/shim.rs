@@ -43,6 +43,7 @@ fn cargo_shim_routes_build_bench_passthrough_and_nested() {
             .env_remove("RATION_DEFAULT_CPUS")
             .env("RATION_SHARED_QOS", "none")
             .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_LIST")
             .env_remove("RATION_HELD")
             .env_remove("RATION_JOB_ID")
             .env_remove("RATION_MAX_WAIT")

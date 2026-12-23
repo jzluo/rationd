@@ -312,6 +312,8 @@ fn spawn_daemon(cfg: &EffectiveConfig) -> Result<(Child, u64), String> {
     cmd.args(["daemon", "--spawned-under-lock"])
         .current_dir(daemon_cwd)
         .env_remove("RATION_HELD")
+        .env_remove("RATION_JOB_ID")
+        .env_remove("RATION_JOB_SOCKET")
         .env_remove("RATION_BYPASS")
         .env_remove("RATION_SHIM_PID")
         .env_remove("RATION_SHIM_DEPTH")
@@ -494,8 +496,23 @@ pub fn is_local_host(host: Option<&str>) -> bool {
     matches!(host, None | Some("local"))
 }
 
-pub fn current_outer_job_id() -> Option<JobId> {
-    if !config::env_is_truthy("RATION_HELD") {
+fn outer_job_matches_daemon(cfg: &EffectiveConfig) -> bool {
+    let Some(origin_sock) = std::env::var_os("RATION_JOB_SOCKET") else {
+        return true;
+    };
+    if origin_sock.is_empty() {
+        return true;
+    }
+    let origin_path = Path::new(&origin_sock);
+    origin_path == cfg.socket_path
+        || sys::file_id(origin_path)
+            .ok()
+            .zip(sys::file_id(&cfg.socket_path).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+pub fn current_outer_job_id_for(cfg: &EffectiveConfig) -> Option<JobId> {
+    if !config::env_is_truthy("RATION_HELD") || !outer_job_matches_daemon(cfg) {
         return None;
     }
     config::env_non_empty("RATION_JOB_ID").and_then(|s| s.parse::<JobId>().ok())
@@ -1375,10 +1392,10 @@ impl OuterJob {
 /// Return the active enclosing job when `RATION_HELD` is set, or an unknown outer job when
 /// `RATION_JOB_ID` is absent or the daemon check errors.
 pub fn inside_live_job(cfg: &EffectiveConfig) -> Option<OuterJob> {
-    if !config::env_is_truthy("RATION_HELD") {
+    if !config::env_is_truthy("RATION_HELD") || !outer_job_matches_daemon(cfg) {
         return None;
     }
-    let Some(job_id) = current_outer_job_id() else {
+    let Some(job_id) = current_outer_job_id_for(cfg) else {
         return Some(OuterJob::unknown());
     };
     let req = Request::Wait {
@@ -1539,6 +1556,13 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         time_limit_secs: opts.time_limit_secs,
     };
 
+    if !cfg.config_errors.is_empty() {
+        return Err(format!(
+            "invalid configuration: {}",
+            cfg.config_errors.join("; ")
+        ));
+    }
+
     let can_fallback = !opts.mode.is_exclusive()
         && opts.locks.is_empty()
         && opts.after.is_empty()
@@ -1570,6 +1594,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                     };
                     let spec = SpawnSpec {
                         job_id: None,
+                        daemon_socket: None,
                         mode: opts.mode,
                         effective_cpus,
                         explicit_cpu_cap,
@@ -1639,7 +1664,12 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                             .as_deref()
                             .map(|w| format!(" (waiting on {w})"))
                             .unwrap_or_default();
-                        eprintln!("[ration] error: gave up after {secs}s in the queue{why}");
+                        drop(reader);
+                        drop(stream);
+                        sys::write_stderr_best_effort(
+                            &format!("[ration] error: gave up after {secs}s in the queue{why}\n"),
+                            None,
+                        );
                         return Ok(124);
                     }
                     Err(e) => return Err(e.into_string()),
@@ -1659,7 +1689,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         .as_deref()
                         .map(|w| format!(", waiting on {w}"))
                         .unwrap_or_default();
-                    eprintln!("[ration] queued #{job_id} (pos {position}{why})");
+                    sys::write_stderr_best_effort(
+                        &format!("[ration] queued #{job_id} (pos {position}{why})\n"),
+                        Some(stream.as_raw_fd()),
+                    );
                 }
             }
             Response::Granted {
@@ -1673,7 +1706,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
             }
             Response::Cancelled { job_id, reason } => {
                 if !opts.quiet {
-                    eprintln!("[ration] job #{job_id} cancelled: {reason}");
+                    sys::write_stderr_best_effort(
+                        &format!("[ration] job #{job_id} cancelled: {reason}\n"),
+                        None,
+                    );
                 }
                 return Ok(130);
             }
@@ -1686,7 +1722,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         && let Mode::Shared { cpus: Some(n) } | Mode::Exclusive { cpus: Some(n) } = opts.mode
         && effective_cpus < n
     {
-        eprintln!("[ration] requested {n} CPUs, granted {effective_cpus}");
+        sys::write_stderr_best_effort(
+            &format!("[ration] requested {n} CPUs, granted {effective_cpus}\n"),
+            Some(stream.as_raw_fd()),
+        );
     }
 
     // Check the lease socket right before spawn so a cancel after grant aborts cleanly.
@@ -1696,6 +1735,7 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
 
     let spec = SpawnSpec {
         job_id: Some(job_id),
+        daemon_socket: Some(&cfg.socket_path),
         mode: opts.mode,
         effective_cpus,
         explicit_cpu_cap,
@@ -1798,14 +1838,6 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     let code = match run_res {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "[ration] error: {}",
-                runner::format_spawn_error(
-                    opts.argv.first().map(String::as_str),
-                    opts.shell.is_some(),
-                    &e,
-                )
-            );
             if write_request(
                 &mut stream,
                 &Request::Release {
@@ -1817,6 +1849,14 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                 let _ = stream.shutdown(Shutdown::Both);
             }
             let _ = lease_reader.join();
+            eprintln!(
+                "[ration] error: {}",
+                runner::format_spawn_error(
+                    opts.argv.first().map(String::as_str),
+                    opts.shell.is_some(),
+                    &e,
+                )
+            );
             return Ok(127);
         }
     };
@@ -1867,7 +1907,7 @@ pub fn follow_local(
     // Exit quietly with 141 (128 + SIGPIPE) if stdout's reader closes while the job is quiet.
     watch_stdout_hup_with(|| std::process::exit(141));
 
-    let waiter = current_outer_job_id();
+    let waiter = current_outer_job_id_for(cfg);
 
     let req = Request::Follow {
         job_id,
@@ -2011,12 +2051,17 @@ fn lease_cancelled_before_spawn(
         rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
     };
     if ready {
-        if let Ok(Response::Cancelled { job_id, reason }) = read_response(reader) {
-            if !quiet {
-                eprintln!("[ration] job #{job_id} cancelled: {reason}");
-            }
-        } else if !quiet {
-            eprintln!("[ration] lease cancelled before command start");
+        // The daemon sends only `Response::Cancelled` (or closes the socket) on an active lease
+        // before spawn. Shut down the lease socket first so the daemon releases slots immediately
+        // even if stderr is slow or backpressured.
+        let msg = if let Ok(Response::Cancelled { job_id, reason }) = read_response(reader) {
+            format!("[ration] job #{job_id} cancelled: {reason}\n")
+        } else {
+            "[ration] lease cancelled before command start\n".to_string()
+        };
+        let _ = stream.shutdown(Shutdown::Both);
+        if !quiet {
+            sys::write_stderr_best_effort(&msg, None);
         }
         return true;
     }

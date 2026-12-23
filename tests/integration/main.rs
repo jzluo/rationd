@@ -48,6 +48,7 @@ impl TestEnv {
             .env("RATION_SHARED_QOS", "none")
             .env("RATION_IDLE_SECS", "10")
             .env_remove("RATION_CPU_POOL")
+            .env_remove("RATION_CPU_LIST")
             .env_remove("RATION_HELD")
             .env_remove("RATION_JOB_ID")
             .env_remove("RATION_MAX_WAIT")

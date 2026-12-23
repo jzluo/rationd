@@ -267,6 +267,13 @@ impl DaemonState {
         }
     }
 
+    fn is_managed_job_startable(&self, sched: &Scheduler, job_id: JobId) -> bool {
+        !self.shutdown.load(Ordering::SeqCst)
+            && !sys::shutdown_signal_received()
+            && !sched.is_shutting_down()
+            && sched.is_running_active(job_id)
+    }
+
     fn spawn_managed_worker(self: &Arc<Self>, grant: ManagedGrant) {
         let Some(exec) = self.pending_managed.lock().unwrap().remove(&grant.job_id) else {
             return;
@@ -278,12 +285,11 @@ impl DaemonState {
             .name(format!("ration-job-{job_id}"))
             .spawn(move || {
                 let _worker_guard = worker_guard;
-                if !st_worker
-                    .scheduler
-                    .lock()
-                    .unwrap()
-                    .is_running_active(job_id)
-                {
+                let startable = {
+                    let sched = st_worker.scheduler.lock().unwrap();
+                    st_worker.is_managed_job_startable(&sched, job_id)
+                };
+                if !startable {
                     st_worker.finish_and_notify(job_id, None, Some("cancelled before start"));
                     return;
                 }
@@ -294,8 +300,19 @@ impl DaemonState {
                 } else {
                     Some(Path::new(exec.cwd.as_str()))
                 };
+                // If a raw wire `Submit` omitted `env`, build a clean daemon environment without
+                // inherited outer job thread caps.
+                let fallback_env = exec.env.is_none().then(|| {
+                    let mut env = runner::collect_process_env();
+                    for &var in runner::THREAD_ENV_VARS {
+                        env.remove(var);
+                    }
+                    env
+                });
+                let effective_env = exec.env.as_ref().or(fallback_env.as_ref());
                 let spawn_spec = SpawnSpec {
                     job_id: Some(job_id),
+                    daemon_socket: Some(&st_worker.socket_path),
                     mode: exec.mode,
                     effective_cpus: grant.effective_cpus,
                     explicit_cpu_cap: grant.explicit_cpu_cap,
@@ -307,7 +324,7 @@ impl DaemonState {
                     cwd: cwd_path,
                     argv: &exec.argv,
                     shell: exec.shell.as_deref(),
-                    env: exec.env.as_ref(),
+                    env: effective_env,
                     set_env: &exec.set_env,
                 };
                 match runner::spawn_managed(&spawn_spec, &out_path, &err_path) {
@@ -320,6 +337,7 @@ impl DaemonState {
                             start_time,
                             Some(pid),
                         );
+                        st_worker.job_done_cv.notify_all();
                         st_worker.apply_deferred_effects(reg_effects);
                         // Wait without reaping (`WNOWAIT`) so the root zombie keeps its PID, PGID,
                         // and SID pinned while teardown runs. On Linux without `/proc`
@@ -826,6 +844,8 @@ pub fn run_daemon(
 
     loop {
         if state.shutdown.load(Ordering::SeqCst) || sys::shutdown_signal_received() {
+            state.shutdown.store(true, Ordering::SeqCst);
+            state.scheduler.lock().unwrap().mark_shutting_down();
             if sys::file_id(&live_lock_path).ok() != Some(live_lock_id) {
                 state.skip_disk_writes.store(true, Ordering::SeqCst);
             }
@@ -1161,8 +1181,16 @@ fn handle_connection(state: Arc<DaemonState>, mut stream: UnixStream) {
                 let _ = write_response(&mut stream, &Response::Error { message });
                 return;
             }
-            let busy = state.scheduler.lock().unwrap().is_busy();
-            if busy && !force {
+            let reject_busy = {
+                let mut sched = state.scheduler.lock().unwrap();
+                if sched.is_busy() && !force {
+                    true
+                } else {
+                    sched.mark_shutting_down();
+                    false
+                }
+            };
+            if reject_busy {
                 let _ = write_response(
                     &mut stream,
                     &Response::Error {
@@ -1372,11 +1400,12 @@ fn handle_acquire(
     args: AcquireArgs,
 ) {
     let (tx, rx) = mpsc::sync_channel(1);
-    // Use `peer_pid` (kernel-verified in the daemon's PID namespace) for wakeups, while gating
-    // `RegisterPid` on `pid_matches_peer` so cross-PID-namespace child PIDs fail closed.
+    // Use `peer_pid` (kernel-verified in the daemon's PID namespace) for wakeups;
+    // gate client-reported `RegisterPid` on `pid_matches_peer`.
     let peer_pid = sys::peer_pid(&stream);
     let pid_matches_peer = peer_pid.is_some_and(|pid| pid == args.client_pid);
     let client_start_time = peer_pid.and_then(sys::process_start_time);
+
     let spec = EnqueueSpec {
         mode: args.mode,
         priority: args.priority,
@@ -1392,12 +1421,14 @@ fn handle_acquire(
         after_any: args.after_any,
         time_limit_secs: args.time_limit_secs,
     };
-
-    let enq = match state.scheduler.lock().unwrap().enqueue(spec, Some(tx)) {
-        Ok(r) => r,
-        Err(message) => {
-            let _ = write_response(&mut stream, &Response::Error { message });
-            return;
+    let enq = {
+        let mut sched = state.scheduler.lock().unwrap();
+        match sched.enqueue(spec, Some(tx)) {
+            Ok(r) => r,
+            Err(message) => {
+                let _ = write_response(&mut stream, &Response::Error { message });
+                return;
+            }
         }
     };
     let job_id = enq.job_id;
@@ -1622,19 +1653,18 @@ fn handle_submit(state: Arc<DaemonState>, stream: &mut UnixStream, args: SubmitA
         set_env: args.set_env,
     };
 
-    // Insert into `pending_managed` while still holding `scheduler` so no concurrent dispatch or
-    // cancellation can observe `job_id` before its execution spec is registered.
+    if !state.scheduler.lock().unwrap().allow_submit() {
+        let _ = write_response(
+            stream,
+            &Response::Error {
+                message: "daemon is running in lease-only mode (allow_submit=false); use foreground `ration -- <cmd>` instead".to_string(),
+            },
+        );
+        return;
+    }
+
     let enq = {
         let mut sched = state.scheduler.lock().unwrap();
-        if !sched.allow_submit() {
-            let _ = write_response(
-                stream,
-                &Response::Error {
-                    message: "daemon is running in lease-only mode (allow_submit=false); use foreground `ration -- <cmd>` instead".to_string(),
-                },
-            );
-            return;
-        }
         match sched.enqueue(spec, None) {
             Ok(r) => {
                 state.pending_managed.lock().unwrap().insert(r.job_id, exec);
@@ -1751,10 +1781,13 @@ fn handle_wait(
     waiter: Option<JobId>,
     include_logs: bool,
 ) {
+    let deadline = timeout_secs.and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
     let _waiter_guard = CounterGuard::increment(&state.active_waiters);
     let _pin_guard = PinJobGuard::pin(&state, job_id);
-    let _nested_wait = waiter.map(|w| NestedWaitGuard::register(&state, w, job_id));
-    let deadline = timeout_secs.and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
+    // Non-blocking `--timeout 0` probes never wait on the target job and must not register a
+    // `NestedWaitGuard` edge (which could otherwise race with concurrent deadlock checks).
+    let waiter = (timeout_secs != Some(0)).then_some(waiter).flatten();
+    let nested_wait = waiter.map(|w| NestedWaitGuard::register(&state, w, job_id));
     let mut last_deadlock_seq: Option<u64> = None;
 
     let result = {
@@ -1802,6 +1835,8 @@ fn handle_wait(
             }
         }
     };
+    // Release the nested-wait edge before post-loop log reads and socket writes.
+    drop(nested_wait);
 
     match result {
         Ok((finished, job)) => {
@@ -1928,6 +1963,9 @@ fn handle_follow(
     tail_lines: Option<usize>,
     waiter: Option<JobId>,
 ) {
+    let _waiter_guard = CounterGuard::increment(&state.active_waiters);
+    // Pin before log validation so history eviction cannot remove the target's summary/logs.
+    let _pin_guard = PinJobGuard::pin(&state, job_id);
     let (initial_job, out_path, err_path) = match validate_log_access(&state, job_id, false) {
         Ok(paths) => paths,
         Err(message) => {
@@ -1936,9 +1974,12 @@ fn handle_follow(
         }
     };
 
-    let _waiter_guard = CounterGuard::increment(&state.active_waiters);
-    let _pin_guard = PinJobGuard::pin(&state, job_id);
-    let _nested_wait = waiter.map(|w| NestedWaitGuard::register(&state, w, job_id));
+    let waiter = if initial_job.as_ref().is_some_and(|j| !j.state.is_terminal()) {
+        waiter
+    } else {
+        None
+    };
+    let mut nested_wait = waiter.map(|w| NestedWaitGuard::register(&state, w, job_id));
     let mut last_deadlock_seq: Option<u64> = None;
 
     let want_out = matches!(which, LogStream::Stdout | LogStream::Both);
@@ -1994,6 +2035,9 @@ fn handle_follow(
             }
             None => true,
         };
+        if is_terminal {
+            nested_wait.take();
+        }
 
         let mut sent_any = false;
         if want_out && let Some(chunk) = read_from_offset(&out_path, &mut out_pos, is_terminal) {

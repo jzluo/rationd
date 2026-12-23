@@ -672,11 +672,13 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
     );
     assert_eq!(String::from_utf8_lossy(&live.stdout).trim(), "LIVE=1");
 
-    // Job #1 is now finished; a call carrying stale RATION_HELD=1 + RATION_JOB_ID=1 must schedule as job #2.
+    // Job #1 is now finished; a call carrying stale RATION_HELD=1 + RATION_JOB_ID=1 + outer
+    // OMP_NUM_THREADS=1 must schedule as job #2 and drop the stale outer thread cap.
     let stale = env
         .cmd()
         .env("RATION_HELD", "1")
         .env("RATION_JOB_ID", "1")
+        .env("OMP_NUM_THREADS", "1")
         .args([
             "-c",
             "2",
@@ -684,7 +686,7 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
             "--",
             "/bin/sh",
             "-c",
-            "echo STALE=$RATION_JOB_ID",
+            "echo STALE=$RATION_JOB_ID OMP=$OMP_NUM_THREADS",
         ])
         .output()
         .unwrap();
@@ -693,7 +695,10 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
         "stderr: {}",
         String::from_utf8_lossy(&stale.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&stale.stdout).trim(), "STALE=2");
+    assert_eq!(
+        String::from_utf8_lossy(&stale.stdout).trim(),
+        "STALE=2 OMP=2"
+    );
 
     // With no daemon running, stale RATION_HELD=1 + RATION_JOB_ID=1 must start a daemon and schedule as job #3.
     assert!(env.run(&["daemon", "stop"]).status.success());
@@ -721,6 +726,36 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
         String::from_utf8_lossy(&stale_no_daemon.stdout).trim(),
         "STALE_ND=3"
     );
+
+    // Cross-daemon job-ID collision: targeting Daemon B (which has a live job #1) from inside
+    // Daemon A's live job #1 must NOT match Daemon B's job #1 via numeric RATION_JOB_ID; it must
+    // schedule independently as Daemon B's job #2 and drop Daemon A's OMP_NUM_THREADS=1 cap.
+    let env_a = TestEnv::new("stale-held-a");
+    let env_b = TestEnv::new("stale-held-b");
+    let hold_b = env_b.run(&["submit", "-c", "1", "--id-only", "--", "/bin/sleep", "30"]);
+    assert!(hold_b.status.success());
+    let hold_b_id = String::from_utf8_lossy(&hold_b.stdout).trim().to_string();
+    assert_eq!(hold_b_id, "1");
+    let cross_script = format!(
+        "echo OUTER=$RATION_JOB_ID; \
+         RATION_STATE_DIR='{}' RATION_SOCKET='{}' RATION_CONFIG='{}' \
+         '{bin}' -c 2 -q -- /bin/sh -c 'echo CROSS=$RATION_JOB_ID OMP=$OMP_NUM_THREADS'",
+        env_b.dir.display(),
+        env_b.sock.display(),
+        env_b.dir.join("config.json").display(),
+    );
+    let cross = env_a.run(&["-c", "1", "-q", "--shell", &cross_script]);
+    let _ = env_b.run(&["cancel", "1"]);
+    assert!(
+        cross.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    let cross_lines: Vec<&str> = std::str::from_utf8(&cross.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(cross_lines, vec!["OUTER=1", "CROSS=2 OMP=2"]);
 }
 
 #[test]

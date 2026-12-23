@@ -668,6 +668,12 @@ fn cmd_submit(parser: Parser, host: Option<String>) -> Result<i32, CliErr> {
     let cfg = EffectiveConfig::load();
 
     let is_local = client::is_local_host(parsed.host.as_deref());
+    if is_local && !cfg.config_errors.is_empty() {
+        return Err(CliErr::Runtime(format!(
+            "invalid configuration: {}",
+            cfg.config_errors.join("; ")
+        )));
+    }
     let cwd = if is_local {
         runner::resolve_submit_cwd(parsed.cwd.as_deref()).map_err(CliErr::Runtime)?
     } else {
@@ -771,7 +777,7 @@ fn cmd_wait(mut parser: Parser, mut host: Option<String>) -> Result<i32, CliErr>
     let cfg = EffectiveConfig::load();
     let multi = job_ids.len() > 1;
     let waiter = if client::is_local_host(host.as_deref()) {
-        client::current_outer_job_id()
+        client::current_outer_job_id_for(&cfg)
     } else {
         None
     };
@@ -2294,9 +2300,17 @@ fn cmd_internal_rpc(cfg: EffectiveConfig, persistent: bool) -> i32 {
                 // whichever session happened to start the daemon.
                 let mut prepared = Ok(());
                 if let Request::Submit { cwd, env, .. } = &mut other {
-                    prepared = runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
-                    if env.is_none() {
-                        *env = Some(runner::collect_process_env());
+                    if !cfg.config_errors.is_empty() {
+                        prepared = Err(format!(
+                            "invalid configuration: {}",
+                            cfg.config_errors.join("; ")
+                        ));
+                    } else {
+                        prepared =
+                            runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
+                        if env.is_none() {
+                            *env = Some(runner::collect_process_env());
+                        }
                     }
                 }
                 match prepared.and_then(|()| client::send_local(&cfg, &other)) {

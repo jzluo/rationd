@@ -583,7 +583,14 @@ fn deleted_socket_and_wiped_state_dir_restore_single_daemon() {
 
     // Wipe the entire state directory while a submitted job is running; the daemon recreates
     // its directories, retakes live.lock, rebinds the socket, and keeps tracking the job.
-    let job_id = job_id(&env.run(&["submit", "--json", "--", "sleep", "20"]));
+    let job2_ready = env.dir.join("job2.ready");
+    let job_id = job_id(&env.run(&[
+        "submit",
+        "--json",
+        "--shell",
+        &format!("echo ok > '{}'; sleep 20", job2_ready.display()),
+    ]));
+    wait_for_file(&job2_ready, "submitted job never started");
     std::fs::remove_dir_all(&env.dir).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !env.sock.exists() {
@@ -847,9 +854,11 @@ fn managed_job_results_and_monotonic_ids_survive_daemon_restart() {
 fn forced_stop_cancels_submitted_jobs_and_leaves_foreground_running() {
     let env = TestEnv::new("force-stop");
     let fg_ready = env.dir.join("fg.ready");
+    let fg_release = env.dir.join("fg.release");
     let sub_pid_file = env.dir.join("sub.pid");
 
-    // Foreground job takes 1/4 CPUs and outlives the force-stop.
+    // Foreground job takes 1/4 CPUs and waits on a release file so it reliably outlives
+    // `daemon stop --force` regardless of spawn latency.
     let fg = env
         .cmd()
         .args([
@@ -858,8 +867,9 @@ fn forced_stop_cancels_submitted_jobs_and_leaves_foreground_running() {
             "1",
             "--shell",
             &format!(
-                "echo ready > '{}'; sleep 0.8; echo fg_done",
-                fg_ready.display()
+                "echo ready > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; echo fg_done",
+                fg_ready.display(),
+                fg_release.display()
             ),
         ])
         .stdout(Stdio::piped())
@@ -916,7 +926,8 @@ fn forced_stop_cancels_submitted_jobs_and_leaves_foreground_running() {
         "running submitted job (pid {sub_pid}) was not terminated"
     );
 
-    // Foreground job finishes without the daemon.
+    // Release the foreground job so it finishes without the daemon.
+    std::fs::write(&fg_release, b"go").unwrap();
     let fg_out = fg.wait_with_output().unwrap();
     assert!(fg_out.status.success());
     assert_eq!(String::from_utf8_lossy(&fg_out.stdout).trim(), "fg_done");
