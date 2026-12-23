@@ -423,7 +423,7 @@ fn sample_macos_mem_mb() -> Option<(u64, u64)> {
             &mut count,
         )
     };
-    if kr != libc::KERN_SUCCESS || count < libc::HOST_VM_INFO64_COUNT {
+    if kr != libc::KERN_SUCCESS {
         return None;
     }
     compute_macos_mem_mb(
