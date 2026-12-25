@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod cpuset;
 mod daemon;
+mod load;
 mod protocol;
 mod runner;
 mod scheduler;
@@ -234,7 +235,7 @@ fn dispatch_cli(args: &[String]) -> Result<i32, CliErr> {
 
 macro_rules! exec_options_help {
     () => {
-        "  -c, --cpus <N>             Reserve N CPUs and cap thread counts (default: max_cpus; 0 for unrationed)
+        "  -c, --cpus <N>             Reserve N CPUs and cap threads/CPU quota (default: max_cpus; 0 for unrationed)
   -x, --exclusive            Wait for active jobs to finish, then run alone at normal priority
   -m, --mem <SIZE>           Memory reservation (e.g. 512M, 8G, 16GiB)
   -H, --host <NAME>          Target host (local or SSH alias)
@@ -453,6 +454,15 @@ fn parse_exec_flags(
         ));
     }
     validate_exec_command(&argv, shell.as_deref())?;
+    if let Some(raw) = set_env
+        .get("RATION_CPU_QUOTA")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && config::parse_bool(raw).is_none()
+    {
+        eprintln!("[ration] warning: invalid RATION_CPU_QUOTA '{raw}' (ignoring)");
+    }
 
     let mode = if exclusive {
         Mode::Exclusive { cpus }
@@ -668,6 +678,12 @@ fn cmd_submit(parser: Parser, host: Option<String>) -> Result<i32, CliErr> {
     let cfg = EffectiveConfig::load();
 
     let is_local = client::is_local_host(parsed.host.as_deref());
+    if is_local && !cfg.config_errors.is_empty() {
+        return Err(CliErr::Runtime(format!(
+            "invalid configuration: {}",
+            cfg.config_errors.join("; ")
+        )));
+    }
     let cwd = if is_local {
         runner::resolve_submit_cwd(parsed.cwd.as_deref()).map_err(CliErr::Runtime)?
     } else {
@@ -771,7 +787,7 @@ fn cmd_wait(mut parser: Parser, mut host: Option<String>) -> Result<i32, CliErr>
     let cfg = EffectiveConfig::load();
     let multi = job_ids.len() > 1;
     let waiter = if client::is_local_host(host.as_deref()) {
-        client::current_outer_job_id()
+        client::current_outer_job_id_for(&cfg)
     } else {
         None
     };
@@ -1256,8 +1272,9 @@ fn handle_budget_local(
     if max_mem_mb == Some(0) {
         return Err("max_mem must be > 0".to_string());
     }
-    let ceiling = if !cfg.cpu_pool_ids.is_empty() {
-        cfg.cpu_pool_ids.len() as u32
+    let pool_len = cfg.cpu_pool_ids.len();
+    let ceiling = if pool_len > 0 {
+        pool_len as u32
     } else {
         cfg.hardware
             .total_cpus
@@ -1976,13 +1993,14 @@ fn cmd_config(mut parser: Parser) -> Result<i32, CliErr> {
             other => return Err(other.unexpected().into()),
         }
     }
-    let cfg = EffectiveConfig::load();
+    let mut cfg = EffectiveConfig::load();
     if !cfg.config_errors.is_empty() {
         return Err(CliErr::Runtime(format!(
             "invalid configuration: {}",
             cfg.config_errors.join("; ")
         )));
     }
+    cfg.effective_cpu_quota = sys::cpu_quota_status(cfg.cpu_quota, None);
     out_println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
     if let Ok(Some(Response::Status(snap))) =
         client::send_local_if_running(&cfg, &Request::Status {})
@@ -2294,9 +2312,17 @@ fn cmd_internal_rpc(cfg: EffectiveConfig, persistent: bool) -> i32 {
                 // whichever session happened to start the daemon.
                 let mut prepared = Ok(());
                 if let Request::Submit { cwd, env, .. } = &mut other {
-                    prepared = runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
-                    if env.is_none() {
-                        *env = Some(runner::collect_process_env());
+                    if !cfg.config_errors.is_empty() {
+                        prepared = Err(format!(
+                            "invalid configuration: {}",
+                            cfg.config_errors.join("; ")
+                        ));
+                    } else {
+                        prepared =
+                            runner::resolve_submit_cwd(Some(cwd.as_str())).map(|dir| *cwd = dir);
+                        if env.is_none() {
+                            *env = Some(runner::collect_process_env());
+                        }
                     }
                 }
                 match prepared.and_then(|()| client::send_local(&cfg, &other)) {
@@ -2350,7 +2376,8 @@ fn print_global_help() {
             "  RATION_MAX_CPUS            Override CPU budget\n",
             "  RATION_DEFAULT_CPUS        Default -c reservation for shared jobs (default: max_cpus; 0 for unrationed)\n",
             "  RATION_MAX_MEM             Override memory budget (e.g. 48G)\n",
-            "  RATION_CPU_POOL            Linux CPU list to pin jobs to (e.g. 0-63 or 0-15,32-47)\n",
+            "  RATION_CPU_POOL            Linux CPU list to restrict jobs to (e.g. 0-63; unset leaves jobs unpinned)\n",
+            "  RATION_CPU_QUOTA           Set to 0/false to disable Linux cgroup v2 CPU limits for -c N (default: true)\n",
             "  RATION_SHARED_QOS          Override shared QoS (auto|background|none)\n",
             "  RATION_IDLE_SECS           Auto-exit daemon after N idle seconds (default: 600; 0 disables)\n",
             "  RATION_ALLOW_SUBMIT        Set to 0/false for lease-only mode (disables `submit`)\n",

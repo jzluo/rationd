@@ -213,6 +213,7 @@ fn unknown_config_keys_warn_and_keep_valid_settings() {
         .env("RATION_DEFAULT_CPUS", "0")
         .env("RATION_IDLE_SECS", "nope")
         .env("RATION_SHARED_QOS", "bogus")
+        .env("RATION_CPU_QUOTA", "maybe")
         .arg("config")
         .output()
         .unwrap();
@@ -222,11 +223,22 @@ fn unknown_config_keys_warn_and_keep_valid_settings() {
         zcfg["default_cpus"], 0,
         "default_cpus=0 must be preserved: {zcfg}"
     );
+    assert_eq!(
+        zcfg["cpu_quota"],
+        cfg!(target_os = "linux"),
+        "invalid RATION_CPU_QUOTA must fall back to default: {zcfg}"
+    );
+    assert_eq!(
+        zcfg.get("effective_cpu_quota").is_some(),
+        cfg!(target_os = "linux"),
+        "effective_cpu_quota should only be present on Linux: {zcfg}"
+    );
     let zerr = String::from_utf8_lossy(&zero_and_invalid.stderr);
     for expected in [
         "RATION_MAX_CPUS",
         "RATION_IDLE_SECS",
         "RATION_SHARED_QOS",
+        "RATION_CPU_QUOTA",
         "default_cpus=1",
     ] {
         assert!(
@@ -532,18 +544,20 @@ fn cli_config_preflight_relative_cwd_and_shim_status_fixes() {
         "stderr={}",
         String::from_utf8_lossy(&remote_bad.stderr)
     );
-    // Malformed config must also refuse to start a daemon.
+    // Malformed config must fail closed for both shared and exclusive runs (never falling back).
     assert!(env.run(&["daemon", "stop"]).status.success());
-    let start_bad = env.run(&["--exclusive", "--", "true"]);
-    assert!(
-        !start_bad.status.success(),
-        "daemon start must fail on malformed config.json"
-    );
-    assert!(
-        String::from_utf8_lossy(&start_bad.stderr).contains("invalid configuration"),
-        "stderr={}",
-        String::from_utf8_lossy(&start_bad.stderr)
-    );
+    for args in [&["--", "true"][..], &["--exclusive", "--", "true"][..]] {
+        let start_bad = env.run(args);
+        assert!(
+            !start_bad.status.success(),
+            "run {args:?} must fail closed on malformed config.json"
+        );
+        let err = String::from_utf8_lossy(&start_bad.stderr);
+        assert!(
+            err.contains("invalid configuration") && !err.contains("running without scheduling"),
+            "args={args:?} stderr={err}"
+        );
+    }
     let _ = std::fs::remove_file(env.dir.join("config.json"));
 
     // 3. `ration --exclusive -- ./built_bin` skips preflight so it waits for an active build creating `./built_bin`.
@@ -973,15 +987,15 @@ fn spawn_errors_give_shell_hint_without_misdiagnosing_shebangs() {
     );
 
     // An existing executable script with a missing `#!` interpreter must NOT falsely say
-    // `command not found`.
+    // `command not found`. The exit code is 127, or 1 when `systemd-run` executes the script.
     let exec_dir = ExecDir::new("bad-shebang");
     let script = exec_dir.0.join("broken.sh");
     std::fs::write(&script, "#!/nonexistent/interp_xyz\necho hi\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let shebang_fg = env.run(&["-q", "--", script.to_str().unwrap()]);
-    assert_eq!(shebang_fg.status.code(), Some(127));
-    let shebang_err = String::from_utf8_lossy(&shebang_fg.stderr);
+    assert!(!shebang_fg.status.success());
+    let shebang_err = String::from_utf8_lossy(&shebang_fg.stderr).to_lowercase();
     assert!(
         shebang_err.contains("failed to execute") && !shebang_err.contains("command not found"),
         "stderr={shebang_err}"
@@ -1087,12 +1101,18 @@ fn broken_pipe_on_stdout_exits_141_without_panic() {
     };
 
     let env = TestEnv::new("broken-pipe");
-    let id = job_id(&env.run(&[
-        "submit",
-        "--json",
-        "--shell",
-        "printf 'line1\\nline2\\nline3\\n'",
-    ]));
+    let id = job_id(
+        &env.cmd()
+            .env("RATION_CPU_QUOTA", "0")
+            .args([
+                "submit",
+                "--json",
+                "--shell",
+                "printf 'line1\\nline2\\nline3\\n'",
+            ])
+            .output()
+            .unwrap(),
+    );
     assert!(
         env.run(&["wait", &id.to_string(), "--timeout", "10"])
             .status
@@ -1146,4 +1166,112 @@ fn watch_quits_on_q_and_restores_the_terminal() {
     pty.expect("typed\r\n");
     pty.expect("got=typed");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn offline_status_and_non_tty_watch_report_host_load_without_starting_daemon() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let env = TestEnv::new("offline-load");
+
+    // 1. Offline `ration status --json` populates valid `host_load` without starting a daemon.
+    let json_out = env.run(&["status", "--json"]);
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status --json must not auto-start daemon"
+    );
+    let snap: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(snap["daemon_pid"], 0);
+    let load = &snap["host_load"];
+    let cpu_total = load["cpu_total"]
+        .as_u64()
+        .expect("missing host_load.cpu_total");
+    let cpu_busy = load["cpu_busy"]
+        .as_f64()
+        .expect("missing host_load.cpu_busy");
+    assert!(cpu_total > 0, "load={load}");
+    assert!(
+        (0.0..=cpu_total as f64).contains(&cpu_busy),
+        "cpu_busy out of range: load={load}"
+    );
+    let scope = load["scope"].as_str().expect("missing host_load.scope");
+    assert!(matches!(scope, "host" | "container"), "scope={scope}");
+    let mem_total = load["mem_total_mb"]
+        .as_u64()
+        .expect("missing host_load.mem_total_mb");
+    let mem_used = load["mem_used_mb"]
+        .as_u64()
+        .expect("missing host_load.mem_used_mb");
+    assert!(mem_total > 0 && mem_used <= mem_total, "load={load}");
+
+    // 2. Offline human-readable `ration status` prints the live load line without starting a daemon.
+    let text_out = env.run(&["status"]);
+    assert!(
+        text_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status must not auto-start daemon"
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    let expected_label = if scope == "container" {
+        "container load:"
+    } else {
+        "host load:"
+    };
+    assert!(
+        text.contains(expected_label) && text.contains("CPUs") && text.contains("RAM"),
+        "expected live load line in offline status:\n{text}"
+    );
+
+    // 3. Non-TTY `ration status -w 0.2` renders live load lines across frames without starting a daemon.
+    let mut watch = env
+        .cmd()
+        .args(["status", "-w", "0.2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = watch.stdout.take().unwrap();
+    let mut captured = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.matches(expected_label).count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "non-TTY watch did not emit 2 load frames; output={captured:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+            let mut buf = [0u8; 4096];
+            let n = stdout.read(&mut buf).unwrap();
+            assert!(n > 0, "watch closed stdout early; output={captured:?}");
+            captured.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    drop(stdout);
+    let exit = watch.wait().unwrap();
+    assert!(
+        exit.code() == Some(141) || exit.success(),
+        "unexpected non-TTY watch exit: {exit:?}"
+    );
+    assert!(
+        !captured.contains('\x1b'),
+        "non-TTY watch emitted ANSI escapes: {captured:?}"
+    );
+    assert!(
+        !env.sock.exists(),
+        "ration status -w must not auto-start daemon while offline"
+    );
 }

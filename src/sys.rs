@@ -41,13 +41,12 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
-    pub fn detect() -> Self {
-        let allowed = detect_allowed_cpus();
+    /// Detect host or container hardware using the given allowed CPU list.
+    pub fn detect_with_allowed(allowed: Vec<u32>) -> Self {
         let avail = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1)
             .max(1);
-        // Honor both OS affinity masks and container cgroup CPU quotas (`available_parallelism`).
         let total_cpus = if !allowed.is_empty() {
             (allowed.len() as u32).min(avail).max(1)
         } else {
@@ -57,11 +56,11 @@ impl HardwareInfo {
         #[cfg(target_os = "macos")]
         let (p0_name, p0_cpus, p1_name, p1_cpus, numa_nodes, total_mem_mb) = (
             sysctl_string("hw.perflevel0.name"),
-            sysctl_int::<u32>("hw.perflevel0.physicalcpu"),
+            sysctl_u32("hw.perflevel0.physicalcpu"),
             sysctl_string("hw.perflevel1.name"),
-            sysctl_int::<u32>("hw.perflevel1.physicalcpu"),
+            sysctl_u32("hw.perflevel1.physicalcpu"),
             None,
-            sysctl_int::<u64>("hw.memsize").map(|b| b / (1024 * 1024)),
+            sysctl_u64("hw.memsize").map(|b| b / (1024 * 1024)),
         );
 
         #[cfg(target_os = "linux")]
@@ -96,24 +95,37 @@ impl HardwareInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_int<T: Default>(name: &str) -> Option<T> {
+pub(crate) fn sysctl_u32(name: &str) -> Option<u32> {
     let cname = CString::new(name).ok()?;
-    let mut val = T::default();
-    let mut size = std::mem::size_of::<T>();
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>();
     let rc = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),
-            (&mut val as *mut T).cast::<libc::c_void>(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
             &mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if rc == 0 && size == std::mem::size_of::<T>() {
-        Some(val)
-    } else {
-        None
-    }
+    (rc == 0 && size == std::mem::size_of::<u32>()).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
+    let cname = CString::new(name).ok()?;
+    let mut val = 0u64;
+    let mut size = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&mut val as *mut u64).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u64>()).then_some(val)
 }
 
 #[cfg(target_os = "macos")]
@@ -621,8 +633,9 @@ pub fn configure_child_process(
     affinity_cpus: &[u32],
     min_nice: Option<i32>,
 ) {
+    // Pre-build the affinity bitmask before `fork()` so `pre_exec` stays strictly async-signal-safe.
     #[cfg(target_os = "linux")]
-    let cpus_owned: Vec<u32> = affinity_cpus.to_vec();
+    let affinity_mask = affinity_mask_from_ids(affinity_cpus);
     #[cfg(not(target_os = "linux"))]
     let _ = affinity_cpus;
 
@@ -642,195 +655,579 @@ pub fn configure_child_process(
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, target);
             }
             #[cfg(target_os = "linux")]
-            if !cpus_owned.is_empty() {
-                apply_linux_affinity(&cpus_owned)?;
+            if !affinity_mask.is_empty() && apply_linux_affinity_mask(&affinity_mask) != 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
 }
 
-/// Bit capacity of `libc::cpu_set_t` (1024 on 64-bit Linux). Use this instead of
-/// `libc::CPU_SETSIZE`, which defaults to 128 on `linux-musl` in `libc` 0.2.
-#[cfg(target_os = "linux")]
-const LINUX_CPU_SET_BITS: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
+/// Maximum affinity mask buffer size in bytes (65,536 CPUs, matching `cpuset::MAX_CPU_ID`).
+#[cfg(any(target_os = "linux", test))]
+const MAX_AFFINITY_MASK_BYTES: usize = 8192;
 
-#[cfg(target_os = "linux")]
-fn cpu_set_to_ids(set: &libc::cpu_set_t) -> Vec<u32> {
+#[cfg(any(target_os = "linux", test))]
+fn affinity_mask_from_ids(cpus: &[u32]) -> Vec<usize> {
+    let Some(&max_cpu) = cpus.iter().max() else {
+        return Vec::new();
+    };
+    let word_bytes = std::mem::size_of::<usize>();
+    let word_bits = usize::BITS as usize;
+    let max_bits = MAX_AFFINITY_MASK_BYTES * 8;
+    let capped_max = (max_cpu as usize).min(max_bits.saturating_sub(1));
+    let min_words = (128 / word_bytes).max(1);
+    let needed_words = (capped_max / word_bits) + 1;
+    let mut mask = vec![0usize; needed_words.max(min_words)];
+    let mut added = 0usize;
+    for &cpu in cpus {
+        let idx = cpu as usize;
+        if idx < max_bits {
+            mask[idx / word_bits] |= 1usize << (idx % word_bits);
+            added += 1;
+        }
+    }
+    if added == 0 { Vec::new() } else { mask }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn affinity_mask_to_ids(mask: &[usize], valid_bytes: usize) -> Vec<u32> {
+    let word_bytes = std::mem::size_of::<usize>();
+    let word_bits = usize::BITS as usize;
+    let valid_words = (valid_bytes / word_bytes).min(mask.len());
     let mut out = Vec::new();
-    for cpu in 0..LINUX_CPU_SET_BITS {
-        if unsafe { libc::CPU_ISSET(cpu, set) } {
-            out.push(cpu as u32);
+    for (wi, &word) in mask.iter().take(valid_words).enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            out.push((wi * word_bits + bit) as u32);
+            w &= w - 1;
         }
     }
     out
 }
 
-#[cfg(target_os = "linux")]
-fn cpu_set_from_ids(cpus: &[u32]) -> (libc::cpu_set_t, usize) {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let mut added = 0usize;
-        for &cpu in cpus {
-            let idx = cpu as usize;
-            if idx < LINUX_CPU_SET_BITS {
-                libc::CPU_SET(idx, &mut set);
-                added += 1;
-            }
-        }
-        (set, added)
-    }
-}
-
-/// Detect the CPU IDs currently allowed for this process.
+/// Detect the CPU IDs allowed for this process via `SYS_sched_getaffinity`, growing the buffer
+/// dynamically for hosts with >1024 CPUs (and avoiding musl's 128-bit `CPU_SETSIZE`).
 #[cfg(target_os = "linux")]
 pub fn detect_allowed_cpus() -> Vec<u32> {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let rc = libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set);
-        if rc != 0 {
-            return Vec::new();
+    let word_bytes = std::mem::size_of::<usize>();
+    let mut words = (128 / word_bytes).max(1);
+    let max_words = (MAX_AFFINITY_MASK_BYTES / word_bytes).max(words);
+    loop {
+        let mut buf = vec![0usize; words];
+        let byte_len = buf.len() * word_bytes;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_getaffinity,
+                0 as libc::pid_t,
+                byte_len,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc >= 0 {
+            return affinity_mask_to_ids(&buf, rc as usize);
         }
-        cpu_set_to_ids(&set)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn detect_allowed_cpus() -> Vec<u32> {
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn apply_linux_affinity(cpus: &[u32]) -> io::Result<()> {
-    let (set, added) = cpu_set_from_ids(cpus);
-    if added == 0 {
-        return Ok(());
-    }
-    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub fn detect_cpu_topology(cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    detect_cpu_topology_from(Path::new("/sys/devices/system/cpu"), cpus)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn detect_cpu_topology(_cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    Vec::new()
-}
-
-/// Detect physical-core (SMT sibling) and shared last-level cache (LLC) grouping keys
-/// for `cpus` from a Linux `/sys/devices/system/cpu`-shaped directory.
-#[cfg(any(target_os = "linux", test))]
-fn detect_cpu_topology_from(cpu_root: &Path, cpus: &[u32]) -> Vec<crate::cpuset::CpuTopo> {
-    use crate::cpuset::{CpuTopo, UNKNOWN_LLC, parse_cpulist};
-    use std::collections::BTreeMap;
-
-    if cpus.is_empty() || !cpu_root.exists() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) && words < max_words {
+            words = (words * 2).min(max_words);
+            continue;
+        }
         return Vec::new();
     }
+}
 
-    let mut core_cache: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
-    let mut llc_cache: BTreeMap<u32, u32> = BTreeMap::new();
+#[cfg(not(target_os = "linux"))]
+pub fn detect_allowed_cpus() -> Vec<u32> {
+    Vec::new()
+}
 
-    // Pass 1a: discover SMT sibling groups across all pool CPUs without caching failures,
-    // so a sibling with readable sysfs fills in one whose files were missing.
-    for &cpu in cpus {
-        if core_cache.contains_key(&cpu) {
-            continue;
+/// Async-signal-safe `sched_setaffinity(0, ...)` supporting >1024 CPUs (and musl).
+/// Returns the raw syscall return code (`0` on success, `-1` on error with `errno` set).
+#[cfg(target_os = "linux")]
+unsafe fn apply_linux_affinity_mask(mask: &[usize]) -> libc::c_long {
+    if mask.is_empty() {
+        return 0;
+    }
+    let byte_len = std::mem::size_of_val(mask);
+    unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0 as libc::pid_t,
+            byte_len,
+            mask.as_ptr(),
+        )
+    }
+}
+
+/// Return present Linux CPU IDs from `/sys/devices/system/cpu/present` (falling back to
+/// `online`), or an empty list if unavailable.
+#[cfg(target_os = "linux")]
+pub fn detect_present_cpus() -> Vec<u32> {
+    std::fs::read_to_string("/sys/devices/system/cpu/present")
+        .or_else(|_| std::fs::read_to_string("/sys/devices/system/cpu/online"))
+        .ok()
+        .and_then(|raw| crate::cpuset::parse_cpulist(raw.trim()).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_present_cpus() -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v2_dir_has_limit(dir: &Path) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(dir.join("cpu.max"))
+        && raw
+            .split_whitespace()
+            .next()
+            .is_some_and(|q| q.parse::<u64>().is_ok())
+    {
+        return true;
+    }
+    for file in ["memory.max", "memory.high"] {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(file))
+            && raw.trim().parse::<u64>().is_ok()
+        {
+            return true;
         }
-        let topo_dir = cpu_root.join(format!("cpu{cpu}/topology"));
-        let siblings = std::fs::read_to_string(topo_dir.join("thread_siblings_list"))
-            .or_else(|_| std::fs::read_to_string(topo_dir.join("core_cpus_list")))
-            .ok()
-            .and_then(|s| parse_cpulist(&s).ok())
-            .filter(|list| list.contains(&cpu));
-        if let Some(list) = siblings {
-            let entry = (list[0], list.len());
-            for &s in &list {
-                core_cache.insert(s, entry);
+    }
+    std::fs::read_to_string(dir.join("cpuset.cpus")).is_ok_and(|raw| !raw.trim().is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CgroupScopeSafety {
+    Safe,
+    NoCgroupV2,
+    OutsideUserSlice,
+    EnclosingLimit,
+}
+
+/// Check whether migrating into
+/// `<cgroup_root>/user.slice/user-<uid>.slice/user@<uid>.service/app.slice` is safe.
+/// Requires cgroup v2 inside `user-<uid>.slice`, with none of `cpu.max`, `memory.max`,
+/// `memory.high`, or `cpuset.cpus` set on any cgroup from the process's cgroup up to
+/// (excluding) the first ancestor shared with `app.slice`.
+#[cfg(any(target_os = "linux", test))]
+fn classify_cgroup_v2_for_user_scope(
+    cgroup_root: &Path,
+    uid: u32,
+    proc_self_cgroup: Option<&str>,
+) -> CgroupScopeSafety {
+    if proc_self_cgroup.and_then(parse_cgroup_v2_path).is_none() {
+        return CgroupScopeSafety::NoCgroupV2;
+    }
+    let ancestors = cgroup_v2_ancestors(cgroup_root, proc_self_cgroup);
+    let Some(leaf) = ancestors.first() else {
+        return CgroupScopeSafety::OutsideUserSlice;
+    };
+    let user_slice = cgroup_root.join(format!("user.slice/user-{uid}.slice"));
+    if !leaf.starts_with(&user_slice) {
+        return CgroupScopeSafety::OutsideUserSlice;
+    }
+    let app_slice = user_slice.join(format!("user@{uid}.service/app.slice"));
+    for dir in &ancestors {
+        if app_slice.starts_with(dir) {
+            break;
+        }
+        if cgroup_v2_dir_has_limit(dir) {
+            return CgroupScopeSafety::EnclosingLimit;
+        }
+    }
+    CgroupScopeSafety::Safe
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_env_value(
+    key: &str,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    set_env.get(key).cloned().or_else(|| match env {
+        Some(map) => map.get(key).cloned(),
+        None => std::env::var(key).ok(),
+    })
+}
+
+/// Probe `$XDG_RUNTIME_DIR/systemd/private` (the socket `systemd-run --user` connects to).
+/// Requires an absolute `XDG_RUNTIME_DIR` and `SO_PEERCRED` matching UID with a visible PID.
+#[cfg(target_os = "linux")]
+fn systemd_user_bus_reachable(
+    uid: u32,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> bool {
+    let Some(xdg) = lookup_env_value("XDG_RUNTIME_DIR", env, set_env) else {
+        return false;
+    };
+    let xdg_path = Path::new(&xdg);
+    if !xdg_path.is_absolute() {
+        return false;
+    }
+    let Ok(stream) = UnixStream::connect(xdg_path.join("systemd/private")) else {
+        return false;
+    };
+    peer_uid(&stream).ok() == Some(uid) && peer_pid(&stream).is_some()
+}
+
+/// Resolved `systemd-run --user --scope` wrapper command and its unique `.scope` unit name.
+pub struct SystemdScopeWrap {
+    pub unit_name: String,
+    pub argv: Vec<String>,
+}
+
+/// Result of deciding whether to wrap a command in a transient user systemd scope.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum SystemdQuotaOutcome {
+    Wrap(SystemdScopeWrap),
+    Skip,
+    Unavailable(&'static str),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_major_version(output: &str) -> Option<u32> {
+    let first_line = output.lines().next()?;
+    let mut words = first_line.split_whitespace();
+    if words.next() != Some("systemd") {
+        return None;
+    }
+    let ver = words.next()?;
+    let digits: String = ver.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_run_major_version(bin: &str) -> Option<u32> {
+    static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
+            .flatten()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_system_bin(name: &str) -> Option<String> {
+    for prefix in ["/usr/bin", "/bin"] {
+        let cand = Path::new(prefix).join(name);
+        if is_executable(&cand) {
+            return cand.to_str().map(str::to_string);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if is_executable(&cand) {
+                return cand.to_str().map(str::to_string);
             }
         }
     }
+    None
+}
 
-    // Pass 1b: discover shared multi-core LLCs using finalized sibling counts.
-    for &cpu in cpus {
-        if llc_cache.contains_key(&cpu) {
-            continue;
-        }
-        let sib_count = core_cache.get(&cpu).map_or(1, |&(_, n)| n);
-        let cache_dir = cpu_root.join(format!("cpu{cpu}/cache"));
-        let mut best: Option<(u32, Vec<u32>)> = None;
-        for idx in 0..16u32 {
-            let idx_dir = cache_dir.join(format!("index{idx}"));
-            if !idx_dir.exists() {
-                break;
-            }
-            if let Ok(kind) = std::fs::read_to_string(idx_dir.join("type"))
-                && kind.trim().eq_ignore_ascii_case("instruction")
-            {
-                continue;
-            }
-            let Some(level) = std::fs::read_to_string(idx_dir.join("level"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Some(shared) = std::fs::read_to_string(idx_dir.join("shared_cpu_list"))
-                .ok()
-                .and_then(|s| parse_cpulist(&s).ok())
-                .filter(|list| list.contains(&cpu))
-            else {
-                continue;
-            };
-            // Only treat a cache as a shared LLC when it spans multiple physical cores;
-            // filtering inside the loop ensures an unshared synthetic L3 leaf in a VM
-            // cannot shadow a valid cluster-shared L2.
-            if level < 2 || shared.len() <= sib_count {
-                continue;
-            }
-            let better = match &best {
-                None => true,
-                Some((best_lvl, best_shared)) => {
-                    (level, shared.len()) > (*best_lvl, best_shared.len())
-                }
-            };
-            if better {
-                best = Some((level, shared));
-            }
-        }
+#[cfg(target_os = "linux")]
+enum QuotaProbeError {
+    NoCgroupV2,
+    OutsideUserSlice,
+    EnclosingLimit,
+    CpuNotDelegated,
+    BusUnreachable,
+    SystemdRunMissing,
+    SystemdVersionUnknown,
+    LingeringOff,
+}
 
-        if let Some((_, shared)) = best {
-            let id = shared[0];
-            for &s in &shared {
-                llc_cache.insert(s, id);
+#[cfg(target_os = "linux")]
+impl QuotaProbeError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NoCgroupV2 => "no cgroup v2",
+            Self::OutsideUserSlice => "outside user systemd slice",
+            Self::EnclosingLimit => "enclosing cgroup sets limits",
+            Self::CpuNotDelegated => "cpu controller not delegated",
+            Self::BusUnreachable => "systemd user bus unreachable",
+            Self::SystemdRunMissing => "systemd-run not found",
+            Self::SystemdVersionUnknown => "systemd version unknown",
+            Self::LingeringOff => "lingering is off; run loginctl enable-linger",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_systemd_cpu_quota_bin(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    launching_pid: Option<u32>,
+) -> Result<&'static str, QuotaProbeError> {
+    let uid = current_euid();
+    let cg_path = match launching_pid {
+        Some(pid) => format!("/proc/{pid}/cgroup"),
+        None => "/proc/self/cgroup".to_string(),
+    };
+    let proc_cg = std::fs::read_to_string(&cg_path).map_err(|_| QuotaProbeError::NoCgroupV2)?;
+    match classify_cgroup_v2_for_user_scope(Path::new("/sys/fs/cgroup"), uid, Some(&proc_cg)) {
+        CgroupScopeSafety::Safe => {}
+        CgroupScopeSafety::NoCgroupV2 => return Err(QuotaProbeError::NoCgroupV2),
+        CgroupScopeSafety::OutsideUserSlice => return Err(QuotaProbeError::OutsideUserSlice),
+        CgroupScopeSafety::EnclosingLimit => return Err(QuotaProbeError::EnclosingLimit),
+    }
+
+    // Require delegated `cpu` controller on `user@<euid>.service`.
+    let user_service_ctrl = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+    ));
+    let ctrls = std::fs::read_to_string(&user_service_ctrl)
+        .map_err(|_| QuotaProbeError::CpuNotDelegated)?;
+    if !ctrls.split_whitespace().any(|c| c == "cpu") {
+        return Err(QuotaProbeError::CpuNotDelegated);
+    }
+
+    if !systemd_user_bus_reachable(uid, env, set_env) {
+        return Err(QuotaProbeError::BusUnreachable);
+    }
+
+    static SYSTEMD_RUN: OnceLock<Option<String>> = OnceLock::new();
+    let bin = SYSTEMD_RUN
+        .get_or_init(|| find_system_bin("systemd-run"))
+        .as_deref()
+        .ok_or(QuotaProbeError::SystemdRunMissing)?;
+
+    if !user_lingers(uid) {
+        return Err(QuotaProbeError::LingeringOff);
+    }
+    Ok(bin)
+}
+
+/// Check whether systemd keeps the user's service running after their last logout. Without
+/// lingering, logging out would stop every job that runs in that service.
+#[cfg(target_os = "linux")]
+fn user_lingers(uid: u32) -> bool {
+    let Some(bin) = find_system_bin("loginctl") else {
+        return false;
+    };
+    // Query by UID because static musl builds can't look up the names of network users.
+    Command::new(bin)
+        .args([
+            "show-user",
+            &uid.to_string(),
+            "--property=Linger",
+            "--value",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.stdout.trim_ascii() == b"yes")
+}
+
+/// Human-readable Linux cgroup v2 CPU limit status for `ration config` and `ration status`.
+/// Returns `None` off Linux.
+#[cfg(target_os = "linux")]
+pub fn cpu_quota_status(enabled: bool, launching_pid: Option<u32>) -> Option<String> {
+    if !enabled {
+        return Some("off".to_string());
+    }
+    let empty = BTreeMap::new();
+    let desc = match probe_systemd_cpu_quota_bin(None, &empty, launching_pid) {
+        Ok(_) => "enforced".to_string(),
+        Err(err) => format!("not enforced ({})", err.reason()),
+    };
+    Some(desc)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_quota_status(_enabled: bool, _launching_pid: Option<u32>) -> Option<String> {
+    None
+}
+
+/// Build a `systemd-run --user --scope` prefix enforcing `CPUQuota=<effective_cpus * 100>%`
+/// (`cpu.max`) when delegated cgroup v2 CPU limits are available. Low-priority jobs also get
+/// `CPUWeight=11` (the cgroup weight equivalent of nice 10).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn systemd_cpu_quota_prefix(
+    effective_cpus: u32,
+    enabled: bool,
+    low_priority: bool,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    inner_prog: &str,
+    resolved_prog: &str,
+    inner_args: &[String],
+) -> SystemdQuotaOutcome {
+    if !enabled || effective_cpus == 0 {
+        return SystemdQuotaOutcome::Skip;
+    }
+    // Avoid double-wrapping when the user is already invoking `systemd-run` directly.
+    if Path::new(inner_prog).file_name().and_then(|n| n.to_str()) == Some("systemd-run")
+        || Path::new(resolved_prog)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("systemd-run")
+    {
+        return SystemdQuotaOutcome::Skip;
+    }
+    let bin = match probe_systemd_cpu_quota_bin(env, set_env, None) {
+        Ok(bin) => bin,
+        Err(err) => return SystemdQuotaOutcome::Unavailable(err.reason()),
+    };
+
+    // Starting in systemd 258, `systemd-run --scope` defaults to `--expand-environment=yes`,
+    // rewriting `$NAME` / `${NAME}` inside command arguments before exec. Check `resolved_prog`
+    // and `inner_args` for `$`, and only run `--version` when one is present: pass
+    // `--expand-environment=no` on systemd >= 254, or run unwrapped if version detection fails.
+    let needs_no_expand = resolved_prog.contains('$') || inner_args.iter().any(|a| a.contains('$'));
+    let pass_no_expand = if needs_no_expand {
+        match systemd_run_major_version(bin) {
+            Some(v) if v >= 254 => true,
+            Some(_) => false,
+            None => {
+                return SystemdQuotaOutcome::Unavailable(
+                    QuotaProbeError::SystemdVersionUnknown.reason(),
+                );
+            }
+        }
+    } else {
+        false
+    };
+
+    // Use an explicit unique scope name so jobs that exec into their own `systemd-run --scope`
+    // in the same PID do not collide with systemd 256+'s default `run-p<PID>-i<pidfd>.scope`.
+    static SCOPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts_low = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u32;
+    let unit_stem = format!("ration-{pid}-{seq}-{ts_low:x}");
+    let unit_name = format!("{unit_stem}.scope");
+    let quota_pct = effective_cpus.saturating_mul(100);
+    let mut argv = vec![
+        bin.to_string(),
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--collect".to_string(),
+        "-q".to_string(),
+        format!("--unit={unit_stem}"),
+    ];
+    if pass_no_expand {
+        argv.push("--expand-environment=no".to_string());
+    }
+    argv.push("-p".to_string());
+    argv.push(format!("CPUQuota={quota_pct}%"));
+    if low_priority {
+        argv.push("-p".to_string());
+        argv.push("CPUWeight=11".to_string());
+    }
+    argv.push("--".to_string());
+    SystemdQuotaOutcome::Wrap(SystemdScopeWrap { unit_name, argv })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub fn systemd_cpu_quota_prefix(
+    _effective_cpus: u32,
+    _enabled: bool,
+    _low_priority: bool,
+    _env: Option<&BTreeMap<String, String>>,
+    _set_env: &BTreeMap<String, String>,
+    _inner_prog: &str,
+    _resolved_prog: &str,
+    _inner_args: &[String],
+) -> SystemdQuotaOutcome {
+    SystemdQuotaOutcome::Skip
+}
+
+/// Clean up a transient `ration-*.scope` after the job's root process exits: if surviving
+/// processes keep the cgroup populated, clear `CPUQuota` when the budget is returned; if the
+/// cgroup is empty and `stop_if_empty` is set (signaled or cancelled jobs), stop the unit so
+/// systemd does not leave an empty scope behind.
+#[cfg(target_os = "linux")]
+pub fn finish_systemd_scope_best_effort(
+    unit_name: &str,
+    stop_if_empty: bool,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) {
+    let uid = current_euid();
+    let events_path = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit_name}/cgroup.events"
+    ));
+    let Ok(events) = std::fs::read_to_string(&events_path) else {
+        return;
+    };
+    let args: &[&str] = if events.lines().any(|l| l.trim() == "populated 1") {
+        &[
+            "--user",
+            "set-property",
+            "--runtime",
+            unit_name,
+            "CPUQuota=",
+        ]
+    } else if stop_if_empty && events.lines().any(|l| l.trim() == "populated 0") {
+        &["--user", "stop", "--no-block", "-q", unit_name]
+    } else {
+        return;
+    };
+
+    static SYSTEMCTL: OnceLock<Option<String>> = OnceLock::new();
+    let Some(bin) = SYSTEMCTL
+        .get_or_init(|| find_system_bin("systemctl"))
+        .as_ref()
+    else {
+        return;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        match lookup_env_value(key, env, set_env) {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
             }
         }
     }
-
-    // Pass 2: emit finalized topology so every known sibling shares one core and LLC.
-    cpus.iter()
-        .map(|&cpu| {
-            let core_id = core_cache.get(&cpu).map_or(cpu, |&(id, _)| id);
-            let llc_id = llc_cache
-                .get(&cpu)
-                .or_else(|| llc_cache.get(&core_id))
-                .copied()
-                .unwrap_or(UNKNOWN_LLC);
-            CpuTopo {
-                cpu,
-                llc: llc_id,
-                core: core_id,
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
             }
-        })
-        .collect()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn finish_systemd_scope_best_effort(
+    _unit_name: &str,
+    _stop_if_empty: bool,
+    _env: Option<&BTreeMap<String, String>>,
+    _set_env: &BTreeMap<String, String>,
+) {
 }
 
 #[cfg(target_os = "linux")]
@@ -854,9 +1251,8 @@ fn detect_linux_mem_mb() -> Option<u64> {
     })();
 
     let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    let cgroup_mb =
-        detect_cgroup_mem_limit_bytes(Path::new("/sys/fs/cgroup"), proc_cgroup.as_deref())
-            .map(|b| (b / (1024 * 1024)).max(1));
+    let cgroup_mb = detect_cgroup_mem_limit(Path::new("/sys/fs/cgroup"), proc_cgroup.as_deref())
+        .map(|(b, _)| (b / (1024 * 1024)).max(1));
 
     match (host_mb, cgroup_mb) {
         (Some(h), Some(c)) => Some(h.min(c)),
@@ -866,72 +1262,69 @@ fn detect_linux_mem_mb() -> Option<u64> {
     }
 }
 
-/// Find the tightest cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit
-/// across this process's cgroup hierarchy, walking from its own cgroup up to `cgroup_root`.
+/// Return ancestor directories from `root/<rel>` up to `root` (inclusive), never escaping `root`.
+/// A container that mounts only its own cgroup at `root` finds its limits there, even when `rel`
+/// is a host path that does not exist inside the container.
 #[cfg(any(target_os = "linux", test))]
-fn detect_cgroup_mem_limit_bytes(
+fn cgroup_ancestor_dirs(root: &Path, rel: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let trimmed = rel.map(|r| r.trim_start_matches('/'));
+    let mut cur = match trimmed {
+        Some(r) if !r.is_empty() && !r.split('/').any(|c| c == "..") => root.join(r),
+        _ => root.to_path_buf(),
+    };
+    loop {
+        dirs.push(cur.clone());
+        if cur == root {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent.starts_with(root) => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    dirs
+}
+
+/// Return cgroup v2 directories from the leaf in `proc_self_cgroup` up to `cgroup_root`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn cgroup_v2_ancestors(
     cgroup_root: &Path,
     proc_self_cgroup: Option<&str>,
-) -> Option<u64> {
+) -> Vec<PathBuf> {
+    let rel = proc_self_cgroup.and_then(parse_cgroup_v2_path);
+    cgroup_ancestor_dirs(cgroup_root, rel.as_deref())
+}
+
+/// Find the tightest cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit across this
+/// process's cgroup hierarchy, along with the outermost directory that sets it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_cgroup_mem_limit(
+    cgroup_root: &Path,
+    proc_self_cgroup: Option<&str>,
+) -> Option<(u64, PathBuf)> {
     const SENTINEL: u64 = 1u64 << 60;
-    let parse_limit = |p: &Path| -> Option<u64> {
-        std::fs::read_to_string(p)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|&b| b > 0 && b < SENTINEL)
+    let tightest = |dirs: Vec<PathBuf>, file: &str| {
+        dirs.into_iter()
+            .rev()
+            .filter_map(|dir| {
+                let raw = std::fs::read_to_string(dir.join(file)).ok()?;
+                let limit = raw.trim().parse::<u64>().ok()?;
+                (limit > 0 && limit < SENTINEL).then_some((limit, dir))
+            })
+            .min_by_key(|(limit, _)| *limit)
     };
-
-    let mut min_limit: Option<u64> = None;
-    let update_min = |min_limit: &mut Option<u64>, val: Option<u64>| {
-        if let Some(v) = val {
-            *min_limit = Some(min_limit.map_or(v, |cur| cur.min(v)));
-        }
-    };
-
-    // Walk cgroup v2 unified hierarchy (`0::<rel_path>`) from leaf up to `cgroup_root`.
-    let v2_rel = proc_self_cgroup.and_then(parse_cgroup_v2_path);
-    let mut cur = match v2_rel.as_deref() {
-        Some(rel) if !rel.is_empty() => cgroup_root.join(rel),
-        _ => cgroup_root.to_path_buf(),
-    };
-    loop {
-        update_min(&mut min_limit, parse_limit(&cur.join("memory.max")));
-        if cur == cgroup_root {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) if parent.starts_with(cgroup_root) => cur = parent.to_path_buf(),
-            _ => break,
-        }
-    }
-
-    if min_limit.is_some() {
-        return min_limit;
-    }
-
-    // Fallback: cgroup v1 memory controller.
-    let v1_root = cgroup_root.join("memory");
-    let v1_rel = proc_self_cgroup.and_then(parse_cgroup_v1_memory_path);
-    let mut cur = match v1_rel.as_deref() {
-        Some(rel) if !rel.is_empty() => v1_root.join(rel),
-        _ => v1_root.clone(),
-    };
-    loop {
-        update_min(
-            &mut min_limit,
-            parse_limit(&cur.join("memory.limit_in_bytes")),
-        );
-        if cur == v1_root {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) if parent.starts_with(&v1_root) => cur = parent.to_path_buf(),
-            _ => break,
-        }
-    }
-    min_limit
+    tightest(
+        cgroup_v2_ancestors(cgroup_root, proc_self_cgroup),
+        "memory.max",
+    )
+    .or_else(|| {
+        let rel = proc_self_cgroup.and_then(parse_cgroup_v1_memory_path);
+        tightest(
+            cgroup_ancestor_dirs(&cgroup_root.join("memory"), rel.as_deref()),
+            "memory.limit_in_bytes",
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -949,9 +1342,10 @@ fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<String> {
 fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<String> {
     for line in proc_self_cgroup.lines() {
         let mut parts = line.splitn(3, ':');
-        let _id = parts.next()?;
-        let controllers = parts.next()?;
-        let path = parts.next()?;
+        let (Some(_id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
         if controllers.split(',').any(|c| c == "memory") {
             return Some(path.trim().trim_start_matches('/').to_string());
         }
@@ -961,7 +1355,7 @@ fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<String> {
 
 pub fn configure_detached_daemon(cmd: &mut Command) {
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -1726,13 +2120,46 @@ pub fn shutdown_signal() -> Option<i32> {
     (sig != 0).then_some(sig)
 }
 
-/// Write `buf` to stdout in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
-/// so a full pipe cannot hang shutdown. When `interruptible` is `true`, returns
-/// `ErrorKind::Interrupted` on a shutdown signal; otherwise gives up after 100ms total so
-/// terminal teardown cannot stall on a paused TTY.
-pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<()> {
+/// Write `buf` to `fd` in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
+/// so a full pipe cannot hang indefinitely. When `interruptible` is `true`, returns
+/// `ErrorKind::Interrupted` on a shutdown signal. When `cancel_fd` is `Some`, also watches it for
+/// `POLLIN | POLLHUP | POLLERR | POLLNVAL` and aborts with `ErrorKind::Interrupted` if it fires.
+fn write_fd_bounded(
+    fd: libc::c_int,
+    mut buf: &[u8],
+    timeout: Option<Duration>,
+    interruptible: bool,
+    cancel_fd: Option<libc::c_int>,
+) -> io::Result<()> {
     const CHUNK: usize = 512;
-    let deadline = (!interruptible).then(|| Instant::now() + Duration::from_millis(100));
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let is_socket =
+        unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK;
+    #[cfg(not(target_os = "linux"))]
+    let socket_chunk = if is_socket {
+        // macOS XNU ignores `MSG_DONTWAIT` on `AF_UNIX` stream sockets, so cap each `POLLOUT`-gated
+        // write to `SO_SNDLOWAT` (falling back to 1 byte), which `poll(POLLOUT)` guarantees is
+        // available.
+        let mut lowat: libc::c_int = 1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDLOWAT,
+                (&mut lowat as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 && lowat > 0 {
+            CHUNK.min(lowat as usize)
+        } else {
+            1
+        }
+    } else {
+        CHUNK
+    };
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     while !buf.is_empty() {
         if interruptible && shutdown_signal_received() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -1744,14 +2171,22 @@ pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<(
             },
             None => 50,
         };
-        let mut pfd = libc::pollfd {
-            fd: libc::STDOUT_FILENO,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let prc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if cancel_fd.is_some() { 2 } else { 1 };
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
         if prc == 0 {
-            if !interruptible {
+            if deadline.is_some() {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
             continue;
@@ -1763,27 +2198,95 @@ pub fn write_stdout_bounded(mut buf: &[u8], interruptible: bool) -> io::Result<(
             }
             return Err(err);
         }
+        if nfds == 2
+            && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        if (pfds[0].revents & (libc::POLLOUT | libc::POLLNVAL)) == 0 {
+            continue;
+        }
         // macOS returns POLLNVAL for `/dev/null`, so fall through to `write(2)`, which succeeds
-        // immediately on `/dev/null` and returns `EBADF` on a closed fd.
-        let n = buf.len().min(CHUNK);
-        let rc =
-            unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast::<libc::c_void>(), n) };
+        // immediately on `/dev/null` and returns `EBADF` on a closed fd. On Linux sockets, use
+        // `send(..., MSG_DONTWAIT | MSG_NOSIGNAL)` so a stream socket with `SO_SNDLOWAT=1` and
+        // fewer than `n` bytes free (or a concurrent writer) cannot block, without changing
+        // `O_NONBLOCK`.
+        // On macOS sockets, `socket_chunk` is capped to `SO_SNDLOWAT`.
+        #[cfg(target_os = "linux")]
+        let (n, rc) = {
+            let n = buf.len().min(CHUNK);
+            let rc = if is_socket {
+                unsafe {
+                    libc::send(
+                        fd,
+                        buf.as_ptr().cast::<libc::c_void>(),
+                        n,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                }
+            } else {
+                unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), n) }
+            };
+            (n, rc)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (_n, rc) = {
+            let n = buf.len().min(if is_socket { socket_chunk } else { CHUNK });
+            let rc = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), n) };
+            (n, rc)
+        };
+        #[cfg(target_os = "linux")]
+        let _ = n;
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
             return Err(err);
         }
         if rc == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "stdout write returned 0",
+                "fd write returned 0",
             ));
         }
         buf = &buf[rc as usize..];
     }
     Ok(())
+}
+
+/// Write `buf` to stdout in chunks of at most 512 bytes (macOS `PIPE_BUF`), polling `POLLOUT`
+/// so a full pipe cannot hang shutdown. When `interruptible` is `true`, returns
+/// `ErrorKind::Interrupted` on a shutdown signal; otherwise gives up after 100ms total so
+/// terminal teardown cannot stall on a paused TTY.
+pub fn write_stdout_bounded(buf: &[u8], interruptible: bool) -> io::Result<()> {
+    write_fd_bounded(
+        libc::STDOUT_FILENO,
+        buf,
+        (!interruptible).then_some(Duration::from_millis(100)),
+        interruptible,
+        None,
+    )
+}
+
+/// Best-effort bounded write to stderr (50ms timeout) so advisory warnings or cancellation
+/// diagnostics while holding a foreground lease can never hang on a full, undrained stderr pipe.
+/// Returns immediately if `cancel_fd` becomes readable or closed while waiting for pipe space.
+pub fn write_stderr_best_effort(msg: &str, cancel_fd: Option<libc::c_int>) {
+    let _ = write_fd_bounded(
+        libc::STDERR_FILENO,
+        msg.as_bytes(),
+        Some(Duration::from_millis(50)),
+        false,
+        cancel_fd,
+    );
 }
 
 /// Ignore Ctrl-Z (SIGTSTP), which would return to the shell with watch mode's terminal state
@@ -2248,6 +2751,7 @@ mod tests {
 
     #[test]
     fn detects_tightest_nested_cgroup_v2_and_v1_memory_limits() {
+        let mem_limit = |root: &Path, cgroup| detect_cgroup_mem_limit(root, cgroup).map(|(b, _)| b);
         let root = std::env::temp_dir().join(format!("rationd-cgroup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
@@ -2261,7 +2765,7 @@ mod tests {
         .unwrap();
         std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(
+            mem_limit(
                 &root,
                 Some("0::/user.slice/user-1000.slice/session-1.scope\n")
             ),
@@ -2271,7 +2775,7 @@ mod tests {
         // Tighter leaf limit wins over ancestor limit.
         std::fs::write(leaf.join("memory.max"), "2147483648\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(
+            mem_limit(
                 &root,
                 Some("0::/user.slice/user-1000.slice/session-1.scope\n")
             ),
@@ -2284,130 +2788,10 @@ mod tests {
         std::fs::create_dir_all(&v1_leaf).unwrap();
         std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "4294967296\n").unwrap();
         assert_eq!(
-            detect_cgroup_mem_limit_bytes(&v1_root, Some("4:memory:/kubepods/pod1\n")),
+            mem_limit(&v1_root, Some("4:memory:/kubepods/pod1\n")),
             Some(4_294_967_296)
         );
 
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn detects_linux_sysfs_llc_smt_and_vm_guard() {
-        use crate::cpuset::{CpuTopo, UNKNOWN_LLC};
-
-        let root = std::env::temp_dir().join(format!("rationd-topo-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-
-        let write_file = |rel: &str, content: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, content).unwrap();
-        };
-
-        // EPYC-like CCD 0 (0-1 + SMT 128-129) and CCD 1 (8-9 + SMT 136-137) with L1/L2/L3.
-        for &(cpu, sibs, l3) in &[
-            (0, "0,128", "0-1,128-129"),
-            (1, "1,129", "0-1,128-129"),
-            (128, "0,128", "0-1,128-129"),
-            (8, "8,136", "8-9,136-137"),
-        ] {
-            write_file(&format!("cpu{cpu}/topology/thread_siblings_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index0/level"), "1");
-            write_file(&format!("cpu{cpu}/cache/index0/type"), "Data");
-            write_file(&format!("cpu{cpu}/cache/index0/shared_cpu_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index1/level"), "4");
-            write_file(&format!("cpu{cpu}/cache/index1/type"), "Instruction");
-            write_file(&format!("cpu{cpu}/cache/index1/shared_cpu_list"), "0-255");
-            write_file(&format!("cpu{cpu}/cache/index2/level"), "2");
-            write_file(&format!("cpu{cpu}/cache/index2/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index2/shared_cpu_list"), sibs);
-            write_file(&format!("cpu{cpu}/cache/index3/level"), "3");
-            write_file(&format!("cpu{cpu}/cache/index3/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index3/shared_cpu_list"), l3);
-        }
-
-        // ARM-like cluster-shared L2 plus an unshared synthetic L3 leaf (must not shadow L2),
-        // using core_cpus_list fallback.
-        write_file("cpu16/topology/core_cpus_list", "16");
-        write_file("cpu16/cache/index0/level", "2");
-        write_file("cpu16/cache/index0/type", "Unified");
-        write_file("cpu16/cache/index0/shared_cpu_list", "16-19");
-        write_file("cpu16/cache/index1/level", "3");
-        write_file("cpu16/cache/index1/type", "Unified");
-        write_file("cpu16/cache/index1/shared_cpu_list", "16");
-
-        // VM with SMT2 + fake per-core L3 (shared_cpu_list == sib_count == 2): UNKNOWN_LLC + core 20.
-        for cpu in [20u32, 21] {
-            write_file(&format!("cpu{cpu}/topology/thread_siblings_list"), "20,21");
-            write_file(&format!("cpu{cpu}/cache/index0/level"), "3");
-            write_file(&format!("cpu{cpu}/cache/index0/type"), "Unified");
-            write_file(&format!("cpu{cpu}/cache/index0/shared_cpu_list"), "20-21");
-        }
-
-        // Partial sysfs: cpu30 lacks topology/cache files, while sibling cpu31 reports both.
-        write_file("cpu31/topology/thread_siblings_list", "30,31");
-        write_file("cpu31/cache/index0/level", "3");
-        write_file("cpu31/cache/index0/type", "Unified");
-        write_file("cpu31/cache/index0/shared_cpu_list", "30-33");
-
-        let got = detect_cpu_topology_from(&root, &[0, 1, 8, 16, 20, 21, 30, 31, 99, 128]);
-        assert_eq!(
-            got,
-            vec![
-                CpuTopo {
-                    cpu: 0,
-                    llc: 0,
-                    core: 0
-                },
-                CpuTopo {
-                    cpu: 1,
-                    llc: 0,
-                    core: 1
-                },
-                CpuTopo {
-                    cpu: 8,
-                    llc: 8,
-                    core: 8
-                },
-                CpuTopo {
-                    cpu: 16,
-                    llc: 16,
-                    core: 16
-                },
-                CpuTopo {
-                    cpu: 20,
-                    llc: UNKNOWN_LLC,
-                    core: 20
-                },
-                CpuTopo {
-                    cpu: 21,
-                    llc: UNKNOWN_LLC,
-                    core: 20
-                },
-                CpuTopo {
-                    cpu: 30,
-                    llc: 30,
-                    core: 30
-                },
-                CpuTopo {
-                    cpu: 31,
-                    llc: 30,
-                    core: 30
-                },
-                CpuTopo {
-                    cpu: 99,
-                    llc: UNKNOWN_LLC,
-                    core: 99
-                },
-                CpuTopo {
-                    cpu: 128,
-                    llc: 0,
-                    core: 0
-                },
-            ]
-        );
-
-        assert!(detect_cpu_topology_from(&root.join("nonexistent"), &[0, 1]).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2593,14 +2977,150 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_cpu_set_handles_cpus_above_128() {
-        const { assert!(LINUX_CPU_SET_BITS >= 1024) };
-        let ids = [0, 127, 128, 255];
-        let (set, added) = cpu_set_from_ids(&ids);
-        assert_eq!(added, ids.len());
-        assert_eq!(cpu_set_to_ids(&set), ids);
+    fn dynamic_affinity_mask_handles_cpus_above_1024() {
+        let ids = [0u32, 1, 127, 128, 255, 1023, 1024, 2047, 4096];
+        let mask = affinity_mask_from_ids(&ids);
+        let byte_len = std::mem::size_of_val(mask.as_slice());
+        assert!(byte_len >= 512);
+        assert_eq!(affinity_mask_to_ids(&mask, byte_len), ids);
+        assert!(affinity_mask_from_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn cgroup_path_sanitization_leaf_limit_check_and_bounded_socket_write() {
+        let root = std::env::temp_dir().join(format!(
+            "rationd-sys-misc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Cgroup paths are walked from leaf to root.
+        let dirs = cgroup_ancestor_dirs(Path::new("/sys/fs/cgroup"), Some("/user.slice/app"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/sys/fs/cgroup/user.slice/app"),
+                PathBuf::from("/sys/fs/cgroup/user.slice"),
+                PathBuf::from("/sys/fs/cgroup"),
+            ]
+        );
+
+        // 2. Cgroup v2 safety check for user-scope migration.
+        let cg_root = root.join("cg");
+        let uid = 1000u32;
+        let user_slice = cg_root.join("user.slice/user-1000.slice");
+        let session = user_slice.join("session-1.scope");
+        let custom_slice = user_slice.join("user@1000.service/custom.slice");
+        let custom_leaf = custom_slice.join("run-1.scope");
+        let slurm_leaf = cg_root.join("slurm/uid_1000/job_1");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&custom_leaf).unwrap();
+        std::fs::create_dir_all(&slurm_leaf).unwrap();
+        // Limits on shared ancestors (`user-1000.slice`) and unconstrained `max` do not block.
+        std::fs::write(user_slice.join("memory.max"), "8589934592\n").unwrap();
+        std::fs::write(session.join("memory.max"), "max\n").unwrap();
+        std::fs::write(session.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(
+                &cg_root,
+                uid,
+                Some("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            ),
+            CgroupScopeSafety::Safe
+        );
+        // Non-user slice (Slurm/Docker/system.slice) is never migrated.
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(&cg_root, uid, Some("0::/slurm/uid_1000/job_1\n"),),
+            CgroupScopeSafety::OutsideUserSlice
+        );
+        // Enclosing custom slice limit (`memory.max` on parent slice) blocks migration.
+        std::fs::write(custom_slice.join("memory.max"), "268435456\n").unwrap();
+        std::fs::write(custom_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(
+                &cg_root,
+                uid,
+                Some("0::/user.slice/user-1000.slice/user@1000.service/custom.slice/run-1.scope\n"),
+            ),
+            CgroupScopeSafety::EnclosingLimit
+        );
+        // Pure cgroup v1 (no `0::` line) is reported distinctly as `NoCgroupV2`.
+        assert_eq!(
+            classify_cgroup_v2_for_user_scope(&cg_root, uid, Some("2:cpu:/user.slice\n")),
+            CgroupScopeSafety::NoCgroupV2
+        );
+        // `cpu.max`, `memory.max`, `memory.high`, and `cpuset.cpus` each block migration.
+        for (file, val) in [
+            ("cpu.max", "400000 100000\n"),
+            ("memory.max", "4294967296\n"),
+            ("memory.high", "2147483648\n"),
+            ("cpuset.cpus", "0-3\n"),
+        ] {
+            let dir = root.join(format!("lim-{file}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), val).unwrap();
+            assert!(
+                cgroup_v2_dir_has_limit(&dir),
+                "expected {file}={val:?} to count as explicit limit"
+            );
+        }
+
+        assert_eq!(
+            parse_systemd_major_version("systemd 258 (258.1-1)\n+PAM"),
+            Some(258)
+        );
+        assert_eq!(
+            parse_systemd_major_version("systemd 253.4 (253)"),
+            Some(253)
+        );
+        assert_eq!(parse_systemd_major_version("not systemd"), None);
+
+        // 3. `write_fd_bounded` never blocks indefinitely on a blocking Unix stream socket with
+        //    `SO_SNDLOWAT=1` and only 1 byte free.
+        use std::io::{Read, Write};
+        let (mut sock_w, mut sock_r) = std::os::unix::net::UnixStream::pair().unwrap();
+        sock_w.set_nonblocking(true).unwrap();
+        let chunk = [b'x'; 4096];
+        while sock_w.write(&chunk).is_ok() {}
+        while sock_w.write(b"x").is_ok() {}
+        let mut one = [0u8; 1];
+        sock_r.read_exact(&mut one).unwrap();
+        sock_w.set_nonblocking(false).unwrap();
+        let wfd = sock_w.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        {
+            let lowat: libc::c_int = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    wfd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDLOWAT,
+                    (&lowat as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+        }
+        let t0 = Instant::now();
+        let _ = write_fd_bounded(
+            wfd,
+            b"[ration] warning: host is busy\n",
+            Some(Duration::from_millis(50)),
+            false,
+            None,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "write_fd_bounded stalled on stream socket with 1 byte free: {:?}",
+            t0.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]

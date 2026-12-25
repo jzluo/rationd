@@ -1,5 +1,5 @@
 use crate::config::{ResolvedQos, default_budget_cpus, format_mem_mb, format_mem_mb_exact};
-use crate::cpuset::{self, CpuPool};
+use crate::cpuset;
 use crate::protocol::{JobId, JobOrigin, JobState, JobSummary, Mode, StatusSnapshot};
 use crate::sys::{HardwareInfo, JobTarget, now_unix_secs};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -96,7 +96,7 @@ pub struct SchedulerConfig {
     pub default_cpus: Option<u32>,
     pub max_mem_mb: Option<u64>,
     pub env_max_mem_mb: Option<u64>,
-    pub cpu_pool: CpuPool,
+    pub cpu_pool: Vec<u32>,
     pub shared_qos: ResolvedQos,
     pub hardware: HardwareInfo,
     pub hostname: String,
@@ -152,11 +152,13 @@ enum TeardownState {
 #[derive(Debug, Clone)]
 struct RunningJob {
     summary: JobSummary,
+    started_at_mono: Instant,
     client_pid: Option<u32>,
     client_start_time: Option<u64>,
     child_pgid: Option<u32>,
     child_sid: Option<u32>,
     deadline: Option<(u64, Instant)>,
+    awaiting_spawn: bool,
     cancel_reason: Option<String>,
     root_exited: bool,
     teardown: TeardownState,
@@ -203,6 +205,61 @@ pub struct ShutdownPlan {
     pub effects: SideEffects,
 }
 
+#[derive(Default)]
+struct QueueFrontier {
+    blocked_locks: BTreeSet<String>,
+    cpu_barrier: bool,
+    mem_barrier: bool,
+    mem_short: bool,
+}
+
+impl QueueFrontier {
+    fn lock_blocked(&self, held_locks: &BTreeMap<String, JobId>, locks: &[String]) -> bool {
+        locks
+            .iter()
+            .any(|l| held_locks.contains_key(l) || self.blocked_locks.contains(l))
+    }
+
+    fn record_locks(&mut self, locks: &[String]) {
+        for l in locks {
+            self.blocked_locks.insert(l.clone());
+        }
+    }
+
+    /// Check whether a ready shared job fits behind the current frontier.
+    /// Returns `true` if runnable, or `false` after recording any barriers/reservations.
+    fn try_admit_shared(
+        &mut self,
+        w: &WaitingJob,
+        shared_used_cpus: u32,
+        used_mem_mb: u64,
+        max_cpus: u32,
+        max_mem_mb: Option<u64>,
+    ) -> bool {
+        let needed_cpus = w.summary.effective_cpus;
+        let needed_mem = w.summary.mem_mb;
+        let cpu_fits = needed_cpus == 0
+            || (!self.cpu_barrier && shared_used_cpus.saturating_add(needed_cpus) <= max_cpus);
+        let mem_exceeds = needed_mem > 0
+            && max_mem_mb.is_some_and(|max_mem| used_mem_mb.saturating_add(needed_mem) > max_mem);
+        let mem_fits = needed_mem == 0 || (!self.mem_barrier && !mem_exceeds);
+        if cpu_fits && mem_fits {
+            return true;
+        }
+        if needed_cpus > 0 {
+            self.cpu_barrier = true;
+        }
+        if needed_mem > 0 && max_mem_mb.is_some() {
+            self.mem_barrier = true;
+            if mem_exceeds {
+                self.mem_short = true;
+            }
+        }
+        self.record_locks(&w.summary.locks);
+        false
+    }
+}
+
 #[derive(Clone)]
 pub struct Scheduler {
     next_id: JobId,
@@ -211,7 +268,7 @@ pub struct Scheduler {
     default_cpus: Option<u32>,
     max_mem_mb: Option<u64>,
     env_max_mem_mb: Option<u64>,
-    cpu_pool: CpuPool,
+    cpu_pool: Vec<u32>,
     exclusive_active: Option<JobId>,
     paused: bool,
     shutting_down: bool,
@@ -233,8 +290,10 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(cfg: SchedulerConfig) -> Self {
+    pub fn new(mut cfg: SchedulerConfig) -> Self {
         let now = Instant::now();
+        cfg.cpu_pool.sort_unstable();
+        cfg.cpu_pool.dedup();
         let max_cpus = if !cfg.cpu_pool.is_empty() {
             cfg.max_cpus.clamp(1, cfg.cpu_pool.len() as u32)
         } else {
@@ -277,6 +336,25 @@ impl Scheduler {
 
     pub fn allow_submit(&self) -> bool {
         self.allow_submit
+    }
+
+    /// Restart a running job's runtime clock once when its child process starts so pre-spawn
+    /// work (such as `--exclusive` load sampling or quota preflight) does not count against
+    /// `--time-limit`.
+    pub fn mark_child_started(&mut self, job_id: JobId) {
+        if let Some(job) = self.running.get_mut(&job_id)
+            && job.awaiting_spawn
+        {
+            job.awaiting_spawn = false;
+            let now = Instant::now();
+            job.started_at_mono = now;
+            if let Some((limit_secs, _)) = job.deadline {
+                job.deadline = now
+                    .checked_add(Duration::from_secs(limit_secs))
+                    .map(|dl| (limit_secs, dl))
+                    .or(job.deadline);
+            }
+        }
     }
 
     pub fn state_seq(&self) -> u64 {
@@ -327,6 +405,10 @@ impl Scheduler {
             && active_waiters == 0
             && (ignore_idle_timer
                 || (self.idle_secs > 0 && self.last_activity.elapsed().as_secs() >= self.idle_secs))
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
     }
 
     pub fn is_busy(&self) -> bool {
@@ -409,6 +491,18 @@ impl Scheduler {
         // has no active nested wait on an unfinished job, iterating to a fixed point so jobs
         // waiting on something that finishes are released in turn. If `job_id` stays queued,
         // nothing else can clear it while `waiter_id` holds its slot.
+        let held = BTreeSet::from([waiter_id]);
+        let sim = self.simulate_fixed_point_without(&held);
+
+        let blocked = sim.queue.iter().any(|w| w.summary.id == job_id);
+        blocked.then(|| {
+            format!(
+                "job #{job_id} cannot start until job #{waiter_id} finishes, and job #{waiter_id} is waiting for it"
+            )
+        })
+    }
+
+    fn simulate_fixed_point_without(&self, held: &BTreeSet<JobId>) -> Self {
         let mut sim = self.clone();
         sim.paused = false;
         let _ = sim.dispatch();
@@ -417,9 +511,9 @@ impl Scheduler {
                 sim.running
                     .keys()
                     .copied()
-                    .filter(|&id| {
-                        id != waiter_id
-                            && !sim.active_waits.get(&id).is_some_and(|targets| {
+                    .filter(|id| {
+                        !held.contains(id)
+                            && !sim.active_waits.get(id).is_some_and(|targets| {
                                 targets.iter().any(|&t| sim.is_unfinished(t))
                             })
                     })
@@ -431,13 +525,7 @@ impl Scheduler {
                 let _ = sim.finish(id, Some(0), None);
             }
         }
-
-        let blocked = sim.queue.iter().any(|w| w.summary.id == job_id);
-        blocked.then(|| {
-            format!(
-                "job #{job_id} cannot start until job #{waiter_id} finishes, and job #{waiter_id} is waiting for it"
-            )
-        })
+        sim
     }
 
     fn start_daemon_teardown(&mut self, job_id: JobId) -> Option<KillTarget> {
@@ -485,6 +573,12 @@ impl Scheduler {
         self.running
             .get(&job_id)
             .is_some_and(|r| r.teardown == TeardownState::DaemonInProgress)
+    }
+
+    /// Mark the scheduler as shutting down so concurrent releases or cancellations cannot
+    /// dispatch queued work while shutdown acquires filesystem locks.
+    pub fn mark_shutting_down(&mut self) {
+        self.shutting_down = true;
     }
 
     /// Transition to shutdown: block new enqueues/dispatches, cancel queued jobs,
@@ -656,7 +750,7 @@ impl Scheduler {
         mut spec: EnqueueSpec,
         tx: Option<SyncSender<GrantEvent>>,
     ) -> Result<EnqueueResult, String> {
-        if self.shutting_down {
+        if self.shutting_down || crate::sys::shutdown_signal_received() {
             return Err("daemon is shutting down".to_string());
         }
         if matches!(spec.mode, Mode::Exclusive { cpus: Some(0) }) {
@@ -682,12 +776,12 @@ impl Scheduler {
         spec.after_any.sort_unstable();
         spec.after_any.dedup();
 
+        let effective_cpus = self.effective_cpus_for(spec.mode);
+
         let (pending_after, pending_after_any) =
             self.resolve_initial_deps(&spec.after, &spec.after_any)?;
 
         let id = self.next_id;
-        self.next_id += 1;
-        let effective_cpus = self.effective_cpus_for(spec.mode);
 
         let summary = JobSummary {
             id,
@@ -730,6 +824,9 @@ impl Scheduler {
             .iter()
             .position(|w| w.summary.priority < waiter.summary.priority)
             .unwrap_or(self.queue.len());
+
+        self.next_id += 1;
+
         self.queue.insert(insert_idx, waiter);
         self.bump_seq();
 
@@ -764,87 +861,149 @@ impl Scheduler {
         }
     }
 
-    fn describe_blocker_for(&self, idx: usize) -> Option<String> {
-        let w = &self.queue[idx];
-        if let Some(&dep) = w
-            .pending_after
-            .iter()
-            .next()
-            .or_else(|| w.pending_after_any.iter().next())
-        {
-            return Some(format!("dependency #{dep}"));
-        }
-        for lock in &w.summary.locks {
-            if let Some(holder) = self.held_locks.get(lock) {
-                return Some(format!("lock '{lock}' held by #{holder}"));
+    fn describe_blocker_for(&self, target_idx: usize) -> Option<String> {
+        self.describe_blockers_up_to(Some(target_idx))
+            .pop()
+            .flatten()
+    }
+
+    fn describe_all_blockers(&self) -> Vec<Option<String>> {
+        self.describe_blockers_up_to(None)
+    }
+
+    /// Compute queued blocker reasons in a single linear pass using the exact same `QueueFrontier`
+    /// barrier rules as `dispatch()`. When `stop_at` is `Some(idx)`, returns a 1-element vec for
+    /// `idx` without scanning past it.
+    fn describe_blockers_up_to(&self, stop_at: Option<usize>) -> Vec<Option<String>> {
+        let limit = stop_at.map_or(self.queue.len(), |idx| (idx + 1).min(self.queue.len()));
+        let mut out = if stop_at.is_some() {
+            Vec::with_capacity(1)
+        } else {
+            Vec::with_capacity(limit)
+        };
+        let shared_used = self.shared_used_cpus();
+        let used_mem = self.used_mem_mb();
+        let running_len = self.running.len();
+        let mut first_ready_exclusive: Option<JobId> = None;
+        let mut queued_locks: BTreeMap<String, (usize, JobId)> = BTreeMap::new();
+        let mut frontier = QueueFrontier::default();
+        let mut hit_exclusive_barrier = false;
+
+        for (idx, w) in self.queue.iter().enumerate().take(limit) {
+            let ready = w.pending_after.is_empty() && w.pending_after_any.is_empty();
+            if ready && w.summary.mode.is_exclusive() && first_ready_exclusive.is_none() {
+                first_ready_exclusive = Some(w.summary.id);
             }
-        }
-        if !w.summary.mode.is_exclusive()
-            && w.summary.mem_mb > 0
-            && let Some(max_mem) = self.max_mem_mb
-            && self.used_mem_mb().saturating_add(w.summary.mem_mb) > max_mem
-        {
-            return Some(format!(
-                "memory {}/{} in use",
-                format_mem_mb(self.used_mem_mb()),
-                format_mem_mb(max_mem)
-            ));
-        }
-        if self.paused {
-            return Some("scheduler is paused".to_string());
-        }
-        if let Some(ex_id) = self.exclusive_active
-            && let Some(job) = self.running.get(&ex_id)
-        {
-            return Some(format!(
-                "#{ex_id} exclusive: {}",
-                truncate_label(&job.summary.label, 48)
-            ));
-        }
-        if let Some(ex) = self.queue.iter().take(idx + 1).find(|q| {
-            q.summary.mode.is_exclusive()
-                && q.pending_after.is_empty()
-                && q.pending_after_any.is_empty()
-        }) && !self.running.is_empty()
-        {
-            return Some(format!(
-                "draining {} active job(s) for #{} exclusive",
-                self.running.len(),
-                ex.summary.id
-            ));
-        }
-        for q in self.queue.iter().take(idx) {
-            if !q.pending_after.is_empty() || !q.pending_after_any.is_empty() {
+
+            let want_result = stop_at.is_none_or(|t| idx == t);
+
+            if want_result {
+                let reason = if let Some(&dep) = w
+                    .pending_after
+                    .iter()
+                    .next()
+                    .or_else(|| w.pending_after_any.iter().next())
+                {
+                    Some(format!("dependency #{dep}"))
+                } else if let Some((lock, holder)) = w
+                    .summary
+                    .locks
+                    .iter()
+                    .find_map(|l| self.held_locks.get(l).map(|h| (l, h)))
+                {
+                    Some(format!("lock '{lock}' held by #{holder}"))
+                } else if !w.summary.mode.is_exclusive()
+                    && w.summary.mem_mb > 0
+                    && let Some(max_mem) = self.max_mem_mb
+                    && used_mem.saturating_add(w.summary.mem_mb) > max_mem
+                {
+                    Some(format!(
+                        "memory {}/{} in use",
+                        format_mem_mb(used_mem),
+                        format_mem_mb(max_mem)
+                    ))
+                } else if self.paused {
+                    Some("scheduler is paused".to_string())
+                } else if let Some(ex_id) = self.exclusive_active
+                    && let Some(job) = self.running.get(&ex_id)
+                {
+                    Some(format!(
+                        "#{ex_id} exclusive: {}",
+                        truncate_label(&job.summary.label, 48)
+                    ))
+                } else if let Some(ex_id) = first_ready_exclusive
+                    && running_len > 0
+                {
+                    Some(format!(
+                        "draining {running_len} active job(s) for #{ex_id} exclusive"
+                    ))
+                } else if let Some((_, lock, q_id)) = w
+                    .summary
+                    .locks
+                    .iter()
+                    .filter_map(|l| {
+                        queued_locks
+                            .get(l)
+                            .map(|&(q_idx, q_id)| (q_idx, l.as_str(), q_id))
+                    })
+                    .min_by_key(|&(q_idx, _, _)| q_idx)
+                {
+                    Some(format!("lock '{lock}' queued ahead by #{q_id}"))
+                } else if w.summary.mem_mb > 0
+                    && let Some(max_mem) = self.max_mem_mb
+                    && frontier.mem_short
+                {
+                    Some(format!(
+                        "memory {}/{} in use",
+                        format_mem_mb(used_mem),
+                        format_mem_mb(max_mem)
+                    ))
+                } else if running_len > 0 && shared_used > 0 {
+                    Some(format!(
+                        "{shared_used}/{} CPUs in use ({running_len} running)",
+                        self.max_cpus
+                    ))
+                } else if frontier.mem_short
+                    && let Some(max_mem) = self.max_mem_mb
+                {
+                    Some(format!(
+                        "memory {}/{} in use",
+                        format_mem_mb(used_mem),
+                        format_mem_mb(max_mem)
+                    ))
+                } else {
+                    None
+                };
+                out.push(reason);
+                if stop_at == Some(idx) {
+                    break;
+                }
+            }
+
+            if !ready {
                 continue;
             }
-            if let Some(lock) = w.summary.locks.iter().find(|l| q.summary.locks.contains(l)) {
-                return Some(format!("lock '{lock}' queued ahead by #{}", q.summary.id));
+            for lock in &w.summary.locks {
+                queued_locks
+                    .entry(lock.clone())
+                    .or_insert((idx, w.summary.id));
             }
+            if hit_exclusive_barrier {
+                continue;
+            }
+            if w.summary.mode.is_exclusive() {
+                hit_exclusive_barrier = true;
+                continue;
+            }
+            if frontier.lock_blocked(&self.held_locks, &w.summary.locks) {
+                frontier.record_locks(&w.summary.locks);
+                continue;
+            }
+            let _ =
+                frontier.try_admit_shared(w, shared_used, used_mem, self.max_cpus, self.max_mem_mb);
         }
-        if w.summary.mem_mb > 0
-            && let Some(max_mem) = self.max_mem_mb
-            && self.queue.iter().take(idx).any(|q| {
-                q.pending_after.is_empty()
-                    && q.pending_after_any.is_empty()
-                    && q.summary.mem_mb > 0
-                    && self.used_mem_mb().saturating_add(q.summary.mem_mb) > max_mem
-            })
-        {
-            return Some(format!(
-                "memory {}/{} in use",
-                format_mem_mb(self.used_mem_mb()),
-                format_mem_mb(max_mem)
-            ));
-        }
-        if !self.running.is_empty() && self.shared_used_cpus() > 0 {
-            return Some(format!(
-                "{}/{} CPUs in use ({} running)",
-                self.shared_used_cpus(),
-                self.max_cpus,
-                self.running.len()
-            ));
-        }
-        None
+
+        out
     }
 
     fn prune_failed_dependencies(&mut self, effects: &mut SideEffects) {
@@ -888,15 +1047,7 @@ impl Scheduler {
         let id = waiter.summary.id;
         let effective_cpus = waiter.summary.effective_cpus;
         let explicit_cpu_cap = self.has_explicit_cpu_cap(waiter.summary.mode);
-        let assigned_cpus = if self.cpu_pool.is_empty() {
-            Vec::new()
-        } else if effective_cpus == 0 {
-            // Explicitly unrationed jobs (`-c 0` / `default_cpus: 0`) get the whole pool
-            // without marking CPUs in use.
-            self.cpu_pool.cpus().to_vec()
-        } else {
-            self.cpu_pool.allocate(effective_cpus as usize)
-        };
+        let assigned_cpus = self.cpu_pool.clone();
         waiter.summary.assigned_cpus = assigned_cpus.clone();
 
         for lock in &waiter.summary.locks {
@@ -913,8 +1064,9 @@ impl Scheduler {
         } else {
             (None, None)
         };
+        let started_at_mono = Instant::now();
         let deadline = waiter.time_limit_secs.and_then(|s| {
-            Instant::now()
+            started_at_mono
                 .checked_add(Duration::from_secs(s))
                 .map(|dl| (s, dl))
         });
@@ -922,11 +1074,13 @@ impl Scheduler {
             id,
             RunningJob {
                 summary: waiter.summary,
+                started_at_mono,
                 client_pid,
                 client_start_time,
                 child_pgid: None,
                 child_sid: None,
                 deadline,
+                awaiting_spawn: true,
                 cancel_reason: None,
                 root_exited: false,
                 teardown: TeardownState::None,
@@ -965,13 +1119,15 @@ impl Scheduler {
         let mut effects = SideEffects::default();
         self.prune_failed_dependencies(&mut effects);
 
-        if self.paused || self.shutting_down || self.exclusive_active.is_some() {
+        if self.paused
+            || self.shutting_down
+            || crate::sys::shutdown_signal_received()
+            || self.exclusive_active.is_some()
+        {
             return effects;
         }
 
-        let mut blocked_locks: BTreeSet<String> = BTreeSet::new();
-        let mut cpu_barrier = false;
-        let mut mem_barrier = false;
+        let mut frontier = QueueFrontier::default();
 
         let mut idx = 0;
         while idx < self.queue.len() {
@@ -982,67 +1138,41 @@ impl Scheduler {
                 continue;
             }
 
-            let is_exclusive = self.queue[idx].summary.mode.is_exclusive();
-            if is_exclusive {
-                let locks_conflict = self.queue[idx]
-                    .summary
-                    .locks
-                    .iter()
-                    .any(|l| self.held_locks.contains_key(l) || blocked_locks.contains(l));
-
-                let can_start =
-                    self.running.is_empty() && !cpu_barrier && !mem_barrier && !locks_conflict;
-
+            if self.queue[idx].summary.mode.is_exclusive() {
+                let locks_conflict =
+                    frontier.lock_blocked(&self.held_locks, &self.queue[idx].summary.locks);
+                let can_start = self.running.is_empty()
+                    && !frontier.cpu_barrier
+                    && !frontier.mem_barrier
+                    && !locks_conflict;
                 if !can_start {
                     // Exclusive barrier: stop scanning so later jobs cannot starve it.
                     break;
                 }
-
                 self.start_queued_job(idx, true, &mut effects);
                 break;
-            } else {
-                let needed_cpus = self.queue[idx].summary.effective_cpus;
-                let needed_mem = self.queue[idx].summary.mem_mb;
-                let lock_blocked = self.queue[idx]
-                    .summary
-                    .locks
-                    .iter()
-                    .any(|l| self.held_locks.contains_key(l) || blocked_locks.contains(l));
-
-                if lock_blocked {
-                    for l in &self.queue[idx].summary.locks {
-                        blocked_locks.insert(l.clone());
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                let cpu_fits = needed_cpus == 0
-                    || (!cpu_barrier
-                        && self.shared_used_cpus().saturating_add(needed_cpus) <= self.max_cpus);
-                let mem_fits = needed_mem == 0
-                    || self.max_mem_mb.is_none_or(|max_mem| {
-                        !mem_barrier && self.used_mem_mb().saturating_add(needed_mem) <= max_mem
-                    });
-                if !cpu_fits || !mem_fits {
-                    // Hold back every budgeted resource this job requested so later
-                    // single-resource jobs cannot starve a job waiting on both CPU and memory.
-                    if needed_cpus > 0 {
-                        cpu_barrier = true;
-                    }
-                    if needed_mem > 0 && self.max_mem_mb.is_some() {
-                        mem_barrier = true;
-                    }
-                    for l in &self.queue[idx].summary.locks {
-                        blocked_locks.insert(l.clone());
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                self.start_queued_job(idx, false, &mut effects);
-                // Keep scanning at `idx` (element shifted left after remove).
             }
+
+            if frontier.lock_blocked(&self.held_locks, &self.queue[idx].summary.locks) {
+                frontier.record_locks(&self.queue[idx].summary.locks);
+                idx += 1;
+                continue;
+            }
+
+            let admitted = frontier.try_admit_shared(
+                &self.queue[idx],
+                self.shared_used_cpus(),
+                self.used_mem_mb(),
+                self.max_cpus,
+                self.max_mem_mb,
+            );
+            if !admitted {
+                idx += 1;
+                continue;
+            }
+
+            self.start_queued_job(idx, false, &mut effects);
+            // Keep scanning at `idx` (element shifted left after remove).
         }
 
         effects
@@ -1075,6 +1205,8 @@ impl Scheduler {
             }
             job.cancel_reason.is_some() && job.teardown == TeardownState::None
         };
+        self.state_seq = self.state_seq.wrapping_add(1);
+        self.mark_child_started(job_id);
         if start_teardown && let Some(target) = self.start_daemon_teardown(job_id) {
             effects.kill_targets.push(target);
         }
@@ -1102,9 +1234,6 @@ impl Scheduler {
 
             if self.exclusive_active == Some(job_id) {
                 self.exclusive_active = None;
-            }
-            if running.summary.effective_cpus > 0 {
-                self.cpu_pool.release(&running.summary.assigned_cpus);
             }
 
             let final_state = if reason.is_some() {
@@ -1267,6 +1396,9 @@ impl Scheduler {
             .running
             .iter()
             .filter_map(|(&id, job)| {
+                if job.summary.origin == JobOrigin::Managed && job.awaiting_spawn {
+                    return None;
+                }
                 let (secs, dl) = job.deadline?;
                 (now >= dl && job.cancel_reason.is_none()).then_some((id, secs))
             })
@@ -1465,7 +1597,7 @@ impl Scheduler {
 
     pub fn snapshot(&self, daemon_pid: u32) -> StatusSnapshot {
         let cpu_pool = if !self.cpu_pool.is_empty() {
-            Some(cpuset::format_cpulist(self.cpu_pool.cpus()))
+            Some(cpuset::format_cpulist(&self.cpu_pool))
         } else {
             None
         };
@@ -1474,6 +1606,7 @@ impl Scheduler {
         } else {
             self.shared_used_cpus()
         };
+        let blockers = self.describe_all_blockers();
         StatusSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_pid,
@@ -1489,6 +1622,8 @@ impl Scheduler {
             max_mem_mb: self.max_mem_mb,
             used_mem_mb: self.used_mem_mb(),
             cpu_pool,
+            cpu_quota: None,
+            submit_cpu_quota: None,
             held_locks: self
                 .held_locks
                 .iter()
@@ -1497,6 +1632,7 @@ impl Scheduler {
             exclusive_active: self.exclusive_active,
             shared_qos: self.shared_qos,
             hardware: self.hardware.clone(),
+            host_load: None,
             running: self
                 .running
                 .values()
@@ -1509,10 +1645,10 @@ impl Scheduler {
             queued: self
                 .queue
                 .iter()
-                .enumerate()
-                .map(|(idx, w)| {
+                .zip(blockers)
+                .map(|(w, waiting_on)| {
                     let mut s = w.summary.clone();
-                    s.waiting_on = self.describe_blocker_for(idx);
+                    s.waiting_on = waiting_on;
                     s
                 })
                 .collect(),
@@ -1607,7 +1743,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(32768),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Utility,
             hardware: mac_hw(),
             hostname: "mac".into(),
@@ -1753,7 +1889,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -1798,7 +1934,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new((0..8).collect()),
+            cpu_pool: (0..8).collect(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -1850,7 +1986,7 @@ mod tests {
                 default_cpus: None,
                 max_mem_mb: Some(1024),
                 env_max_mem_mb: None,
-                cpu_pool: CpuPool::new(Vec::new()),
+                cpu_pool: Vec::new(),
                 shared_qos: ResolvedQos::Utility,
                 hardware: mac_hw(),
                 hostname: "mac".into(),
@@ -1958,7 +2094,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2023,7 +2159,7 @@ mod tests {
             default_cpus: Some(0),
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2058,7 +2194,7 @@ mod tests {
             default_cpus: Some(8),
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::new(Vec::new()),
+            cpu_pool: Vec::new(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2121,92 +2257,7 @@ mod tests {
     }
 
     #[test]
-    fn unsized_job_uses_whole_cpu_pool_without_releasing_sized_slices() {
-        let mut s = Scheduler::new(SchedulerConfig {
-            initial_next_id: 1,
-            max_cpus: 8,
-            env_max_cpus: None,
-            default_cpus: None,
-            max_mem_mb: Some(262144),
-            env_max_mem_mb: None,
-            cpu_pool: CpuPool::new((0..8).collect()),
-            shared_qos: ResolvedQos::Nice,
-            hardware: linux_256_hw(),
-            hostname: "bigbox".into(),
-            idle_secs: 600,
-            allow_submit: true,
-            disable_auto_exit: false,
-        });
-
-        let (tx1, rx1) = mpsc::sync_channel(1);
-        let (tx2, rx2) = mpsc::sync_channel(1);
-        let (tx3, rx3) = mpsc::sync_channel(1);
-
-        let r1 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(2) }, "sized1"),
-            tx1,
-        );
-        deliver(r1.effects);
-        let slice1 = match rx1.try_recv().unwrap() {
-            GrantEvent::Granted {
-                effective_cpus: 2,
-                assigned_cpus,
-                ..
-            } => assigned_cpus,
-            other => panic!("unexpected grant for sized1: {other:?}"),
-        };
-        assert_eq!(slice1, vec![0, 1]);
-
-        let r2 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(0) }, "unrationed"),
-            tx2,
-        );
-        deliver(r2.effects);
-        assert!(matches!(
-            rx2.try_recv(),
-            Ok(GrantEvent::Granted {
-                effective_cpus: 0,
-                assigned_cpus,
-                ..
-            }) if assigned_cpus == (0..8).collect::<Vec<_>>()
-        ));
-        assert_eq!(s.snapshot(1).used_cpus, 2);
-
-        // Finishing the unrationed `-c 0` job must not release sized1's slice.
-        s.finish(r2.job_id, Some(0), None);
-
-        let r3 = enq(
-            &mut s,
-            make_spec(Mode::Shared { cpus: Some(2) }, "sized2"),
-            tx3,
-        );
-        deliver(r3.effects);
-        let slice3 = match rx3.try_recv().unwrap() {
-            GrantEvent::Granted {
-                effective_cpus: 2,
-                assigned_cpus,
-                ..
-            } => assigned_cpus,
-            other => panic!("unexpected grant for sized2: {other:?}"),
-        };
-        assert_eq!(slice3, vec![2, 3]);
-    }
-
-    #[test]
-    fn shared_and_exclusive_jobs_respect_l3_and_smt_topology() {
-        // 2 LLCs x 4 physical cores x 2 interleaved SMT threads:
-        // LLC 0: (0,1), (2,3), (4,5), (6,7); LLC 8: (8,9), (10,11), (12,13), (14,15).
-        let cpus: Vec<u32> = (0..16).collect();
-        let topo: Vec<cpuset::CpuTopo> = cpus
-            .iter()
-            .map(|&c| cpuset::CpuTopo {
-                cpu: c,
-                llc: (c / 8) * 8,
-                core: c & !1,
-            })
-            .collect();
+    fn cpu_pool_acts_as_pool_fence() {
         let mut s = Scheduler::new(SchedulerConfig {
             initial_next_id: 1,
             max_cpus: 16,
@@ -2214,7 +2265,7 @@ mod tests {
             default_cpus: None,
             max_mem_mb: Some(262144),
             env_max_mem_mb: None,
-            cpu_pool: CpuPool::with_topology(cpus, &topo),
+            cpu_pool: (0..16).collect(),
             shared_qos: ResolvedQos::Nice,
             hardware: linux_256_hw(),
             hostname: "bigbox".into(),
@@ -2223,35 +2274,24 @@ mod tests {
             disable_auto_exit: false,
         });
 
-        // Exclusive `-c 4` gets 4 distinct physical cores in one LLC, not 2 cores + 2 SMT siblings.
-        let (tx_ex, rx_ex) = mpsc::sync_channel(1);
-        let r_ex = enq(
+        // A `-c 4` job receives the full `0-15` pool mask so the OS scheduler can balance across
+        // it.
+        let (tx_fence, rx_fence) = mpsc::sync_channel(1);
+        let r_fence = enq(
             &mut s,
-            make_spec(Mode::Exclusive { cpus: Some(4) }, "ex"),
-            tx_ex,
+            make_spec(Mode::Shared { cpus: Some(4) }, "fenced"),
+            tx_fence,
         );
-        deliver(r_ex.effects);
+        deliver(r_fence.effects);
         assert!(matches!(
-            rx_ex.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![0, 2, 4, 6]
+            rx_fence.try_recv(),
+            Ok(GrantEvent::Granted {
+                effective_cpus: 4,
+                assigned_cpus,
+                ..
+            }) if assigned_cpus == (0..16).collect::<Vec<_>>()
         ));
-        s.finish(r_ex.job_id, Some(0), None);
-
-        // Shared `-c 1` jobs spread across both LLCs and remain unaffected by exclusive finish.
-        let (tx1, rx1) = mpsc::sync_channel(1);
-        let (tx2, rx2) = mpsc::sync_channel(1);
-        let r1 = enq(&mut s, make_spec(Mode::Shared { cpus: Some(1) }, "s1"), tx1);
-        deliver(r1.effects);
-        let r2 = enq(&mut s, make_spec(Mode::Shared { cpus: Some(1) }, "s2"), tx2);
-        deliver(r2.effects);
-        assert!(matches!(
-            rx1.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![0]
-        ));
-        assert!(matches!(
-            rx2.try_recv(),
-            Ok(GrantEvent::Granted { assigned_cpus, .. }) if assigned_cpus == vec![8]
-        ));
+        s.finish(r_fence.job_id, Some(0), None);
     }
 
     #[test]
@@ -2721,5 +2761,106 @@ mod tests {
         assert!(late.effects.kill_targets.is_empty());
         assert_eq!(s.begin_shutdown().cancelled_submitted, 0);
         assert!(!s.has_active_teardowns());
+    }
+
+    #[test]
+    fn runtime_clock_restarts_once_when_child_registers() {
+        let mut s = mac_scheduler(8);
+        let mut spec = make_spec(Mode::Exclusive { cpus: None }, "excl-tl");
+        spec.time_limit_secs = Some(2);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let r = enq(&mut s, spec, tx);
+        assert!(r.granted_now);
+        assert!(s.running[&r.job_id].awaiting_spawn);
+        // Simulate 120ms spent in pre-spawn sampling before child registers.
+        let orig_dl = s.running[&r.job_id].deadline.unwrap().1;
+        s.running.get_mut(&r.job_id).unwrap().started_at_mono = Instant::now()
+            .checked_sub(Duration::from_millis(120))
+            .unwrap();
+        let _ = s.register_child_pgid(r.job_id, 4242, Some(1), Some(4242));
+        let restarted_dl = s.running[&r.job_id].deadline.unwrap().1;
+        assert!(
+            restarted_dl > orig_dl,
+            "expected deadline to restart on first child registration"
+        );
+        assert!(!s.running[&r.job_id].awaiting_spawn);
+
+        // Subsequent `mark_child_started` calls are no-ops (cannot repeatedly extend deadline).
+        std::thread::sleep(Duration::from_millis(20));
+        s.mark_child_started(r.job_id);
+        assert_eq!(s.running[&r.job_id].deadline.unwrap().1, restarted_dl);
+        s.finish(r.job_id, Some(0), None);
+    }
+
+    #[test]
+    fn managed_exclusive_pre_spawn_busy_check_is_exempt_from_early_expiry() {
+        let mut s = mac_scheduler(8);
+        let mut spec = make_spec(Mode::Exclusive { cpus: None }, "managed-ex");
+        spec.origin = JobOrigin::Managed;
+        spec.time_limit_secs = Some(1);
+        let r = s.enqueue(spec, None).unwrap();
+        assert!(r.granted_now);
+        let job = s.running.get_mut(&r.job_id).unwrap();
+        job.started_at_mono = Instant::now()
+            .checked_sub(Duration::from_millis(1050))
+            .unwrap();
+        job.deadline = Some((
+            1,
+            Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .unwrap(),
+        ));
+        // Before `register_child_pgid`, `cancel_expired` must NOT kill the unstarted exclusive job.
+        assert!(s.cancel_expired().is_empty());
+        assert!(s.is_running_active(r.job_id));
+        // `register_child_pgid` restarts the clock so the full `time_limit` runs.
+        let _ = s.register_child_pgid(r.job_id, 9001, Some(10), None);
+        let (_, dl) = s.running[&r.job_id].deadline.unwrap();
+        assert!(dl > Instant::now());
+        s.finish(r.job_id, Some(0), None);
+    }
+
+    #[test]
+    fn cpu_job_behind_memory_barrier_reports_memory_blocker() {
+        let mut s = Scheduler::new(SchedulerConfig {
+            initial_next_id: 1,
+            max_cpus: 4,
+            env_max_cpus: None,
+            default_cpus: None,
+            max_mem_mb: Some(32 * 1024),
+            env_max_mem_mb: None,
+            cpu_pool: Vec::new(),
+            shared_qos: ResolvedQos::None,
+            hardware: linux_256_hw(),
+            hostname: "linux".into(),
+            idle_secs: 600,
+            allow_submit: true,
+            disable_auto_exit: false,
+        });
+
+        // Zero-memory CPU job queued behind a memory-blocked CPU barrier while only `-c 0 --mem`
+        // is running reports the memory blocker instead of `None`.
+        let (tx1, _) = mpsc::sync_channel(1);
+        let mut j1 = make_spec(Mode::Shared { cpus: Some(0) }, "mem-holder");
+        j1.mem_mb = 24 * 1024;
+        let r1 = enq(&mut s, j1, tx1);
+        assert!(r1.granted_now);
+
+        let (tx2, _) = mpsc::sync_channel(1);
+        let mut j2 = make_spec(Mode::Shared { cpus: Some(2) }, "mem-waiter");
+        j2.mem_mb = 16 * 1024;
+        let r2 = enq(&mut s, j2, tx2);
+        assert!(!r2.granted_now);
+
+        let (tx3, _) = mpsc::sync_channel(1);
+        let j3 = make_spec(Mode::Shared { cpus: Some(2) }, "cpu-behind-mem");
+        let r3 = enq(&mut s, j3, tx3);
+        assert!(!r3.granted_now);
+        assert_eq!(r3.waiting_on.as_deref(), Some("memory 24G/32G in use"));
+        let snap = s.snapshot(1);
+        assert_eq!(
+            snap.queued[1].waiting_on.as_deref(),
+            Some("memory 24G/32G in use")
+        );
     }
 }

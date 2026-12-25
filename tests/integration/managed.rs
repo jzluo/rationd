@@ -215,7 +215,13 @@ fn follow_stops_with_141_when_stdout_closes() {
         "i=0; while [ $i -lt 60 ]; do echo line-$i; i=$((i+1)); sleep 0.1; done",
         "echo line-0; sleep 30",
     ] {
-        let id = job_id(&env.run(&["submit", "-c", "1", "--json", "--shell", script]));
+        let id = job_id(
+            &env.cmd()
+                .env("RATION_CPU_QUOTA", "0")
+                .args(["submit", "-c", "1", "--json", "--shell", script])
+                .output()
+                .unwrap(),
+        );
 
         let mut follow = env
             .cmd()
@@ -1096,4 +1102,58 @@ fn cancel_stops_jobs_under_process_inspection_and_signal_sandboxes() {
             "signal-sandboxed daemon cancel left child pid {fg_pid} alive"
         );
     }
+}
+
+#[test]
+fn submit_exclusive_enqueues_before_busy_sample_preserving_fifo() {
+    let env = TestEnv::new("submit-ex-fifo");
+    // Warm daemon so both submits hit an already-running daemon.
+    assert!(env.run(&["-q", "-c", "1", "--", "true"]).status.success());
+
+    // Launch `submit --exclusive` first, then a shared `submit -c 1` 30ms later (well inside the
+    // 100ms busy-sampling window). The exclusive job must claim the lower job ID and run first.
+    let ex_child = env
+        .cmd()
+        .args([
+            "submit",
+            "--exclusive",
+            "--json",
+            "--",
+            "/bin/sleep",
+            "0.25",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    let shared_out = env.run(&["submit", "-c", "1", "--json", "--", "true"]);
+    let ex_out = ex_child.wait_with_output().unwrap();
+
+    assert!(
+        ex_out.status.success(),
+        "exclusive submit failed: stderr={}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    assert!(
+        shared_out.status.success(),
+        "shared submit failed: stderr={}",
+        String::from_utf8_lossy(&shared_out.stderr)
+    );
+    let ex_json: Value = serde_json::from_slice(&ex_out.stdout).unwrap();
+    let shared_json: Value = serde_json::from_slice(&shared_out.stdout).unwrap();
+    let ex_id = ex_json["job_id"].as_u64().unwrap();
+    let shared_id = shared_json["job_id"].as_u64().unwrap();
+    assert!(
+        ex_id < shared_id,
+        "shared submit jumped ahead of earlier exclusive submit: ex={ex_json} shared={shared_json}"
+    );
+    assert_eq!(ex_json["state"].as_str(), Some("running"));
+    assert_eq!(shared_json["state"].as_str(), Some("queued"));
+
+    assert!(
+        env.run(&["wait", &shared_id.to_string(), "-t", "10"])
+            .status
+            .success()
+    );
 }

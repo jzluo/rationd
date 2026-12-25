@@ -68,7 +68,12 @@ fn foreground_run_reports_clamped_cpu_request() {
     assert!(quiet.status.success());
     assert_eq!(String::from_utf8_lossy(&quiet.stderr), "");
 
-    let exact = env.run(&["-c", "4", "--", "true"]);
+    let exact = env
+        .cmd()
+        .env("RATION_CPU_QUOTA", "0")
+        .args(["-c", "4", "--", "true"])
+        .output()
+        .unwrap();
     assert!(exact.status.success());
     assert_eq!(String::from_utf8_lossy(&exact.stderr), "");
 }
@@ -672,11 +677,13 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
     );
     assert_eq!(String::from_utf8_lossy(&live.stdout).trim(), "LIVE=1");
 
-    // Job #1 is now finished; a call carrying stale RATION_HELD=1 + RATION_JOB_ID=1 must schedule as job #2.
+    // Job #1 is now finished; a call carrying stale RATION_HELD=1 + RATION_JOB_ID=1 + outer
+    // OMP_NUM_THREADS=1 must schedule as job #2 and drop the stale outer thread cap.
     let stale = env
         .cmd()
         .env("RATION_HELD", "1")
         .env("RATION_JOB_ID", "1")
+        .env("OMP_NUM_THREADS", "1")
         .args([
             "-c",
             "2",
@@ -684,7 +691,7 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
             "--",
             "/bin/sh",
             "-c",
-            "echo STALE=$RATION_JOB_ID",
+            "echo STALE=$RATION_JOB_ID OMP=$OMP_NUM_THREADS",
         ])
         .output()
         .unwrap();
@@ -693,7 +700,10 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
         "stderr: {}",
         String::from_utf8_lossy(&stale.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&stale.stdout).trim(), "STALE=2");
+    assert_eq!(
+        String::from_utf8_lossy(&stale.stdout).trim(),
+        "STALE=2 OMP=2"
+    );
 
     // With no daemon running, stale RATION_HELD=1 + RATION_JOB_ID=1 must start a daemon and schedule as job #3.
     assert!(env.run(&["daemon", "stop"]).status.success());
@@ -721,6 +731,36 @@ fn stale_ration_held_schedules_new_job_while_live_job_runs_directly() {
         String::from_utf8_lossy(&stale_no_daemon.stdout).trim(),
         "STALE_ND=3"
     );
+
+    // Cross-daemon job-ID collision: targeting Daemon B (which has a live job #1) from inside
+    // Daemon A's live job #1 must NOT match Daemon B's job #1 via numeric RATION_JOB_ID; it must
+    // schedule independently as Daemon B's job #2 and drop Daemon A's OMP_NUM_THREADS=1 cap.
+    let env_a = TestEnv::new("stale-held-a");
+    let env_b = TestEnv::new("stale-held-b");
+    let hold_b = env_b.run(&["submit", "-c", "1", "--id-only", "--", "/bin/sleep", "30"]);
+    assert!(hold_b.status.success());
+    let hold_b_id = String::from_utf8_lossy(&hold_b.stdout).trim().to_string();
+    assert_eq!(hold_b_id, "1");
+    let cross_script = format!(
+        "echo OUTER=$RATION_JOB_ID; \
+         RATION_STATE_DIR='{}' RATION_SOCKET='{}' RATION_CONFIG='{}' \
+         '{bin}' -c 2 -q -- /bin/sh -c 'echo CROSS=$RATION_JOB_ID OMP=$OMP_NUM_THREADS'",
+        env_b.dir.display(),
+        env_b.sock.display(),
+        env_b.dir.join("config.json").display(),
+    );
+    let cross = env_a.run(&["-c", "1", "-q", "--shell", &cross_script]);
+    let _ = env_b.run(&["cancel", "1"]);
+    assert!(
+        cross.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    let cross_lines: Vec<&str> = std::str::from_utf8(&cross.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(cross_lines, vec!["OUTER=1", "CROSS=2 OMP=2"]);
 }
 
 #[test]
@@ -1069,6 +1109,70 @@ with open({count_str:?}, "w") as f:
         count.trim(),
         "1",
         "foreground cancel should deliver SIGTERM once, got {count}"
+    );
+
+    // Separate-session (`setsid`) worker: root exits immediately on SIGTERM while the `setsid`
+    // worker traps SIGTERM for graceful cleanup. Scope cleanup must NOT fire on a populated scope
+    // and deliver a second SIGTERM during daemon-owned grace teardown.
+    let sid_ready = env.dir.join("sid_ready");
+    let sid_count = env.dir.join("sid_term_count");
+    let sid_ready_str = sid_ready.display().to_string();
+    let sid_count_str = sid_count.display().to_string();
+    let sid_script = format!(
+        r#"
+import os, signal, subprocess, sys, time
+worker = r'''
+import os, signal, time
+os.setsid()
+count = 0
+done = False
+def on_term(_sig, _frame):
+    global count, done
+    count += 1
+    with open({sid_count_str:?}, "w") as f:
+        f.write(str(count))
+    done = True
+signal.signal(signal.SIGTERM, on_term)
+with open({sid_ready_str:?}, "w") as f:
+    f.write("READY")
+while not done:
+    time.sleep(0.02)
+time.sleep(0.4)
+with open({sid_count_str:?}, "w") as f:
+    f.write(str(count))
+'''
+subprocess.Popen([sys.executable, "-c", worker])
+time.sleep(30)
+"#
+    );
+    let fg_sid = env
+        .cmd()
+        .args(["-q", "-c", "1", "--", "python3", "-c", &sid_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&sid_ready, "setsid worker never became ready");
+    thread::sleep(Duration::from_millis(80));
+    let st2: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+    let sid_id = st2["running"][0]["id"].as_u64().unwrap();
+    assert!(env.run(&["cancel", &sid_id.to_string()]).status.success());
+    let _ = fg_sid.wait_with_output().unwrap();
+    // Wait briefly for daemon grace teardown to finish and worker to flush final count.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let s: Value = serde_json::from_slice(&env.run(&["status", "--json"]).stdout).unwrap();
+        if s["running"].as_array().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let sid_term = std::fs::read_to_string(&sid_count).unwrap();
+    assert_eq!(
+        sid_term.trim(),
+        "1",
+        "foreground cancel sent duplicate SIGTERM to setsid worker: count={sid_term}"
     );
 }
 

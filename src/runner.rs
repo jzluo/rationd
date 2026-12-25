@@ -4,7 +4,7 @@ use crate::protocol::{JobId, Mode};
 use crate::sys::{self, ForegroundSignalGuard, JobTarget, TtyForegroundGuard};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -28,11 +28,17 @@ pub const THREAD_ENV_VARS: &[&str] = &[
 
 pub struct SpawnSpec<'a> {
     pub job_id: Option<JobId>,
+    pub daemon_socket: Option<&'a Path>,
     pub mode: Mode,
     pub effective_cpus: u32,
     pub explicit_cpu_cap: bool,
     pub host_total_cpus: u32,
     pub assigned_cpus: &'a [u32],
+    /// Hard Linux cgroup v2 `CPUQuota` (`<n * 100>%`) cap, enforced via
+    /// `systemd-run --user --scope` if enabled and available.
+    pub cpu_quota_cpus: Option<u32>,
+    /// Config-file default for Linux cgroup v2 CPU limits when `RATION_CPU_QUOTA` is unset.
+    pub cpu_quota_default: bool,
     pub mem_mb: u64,
     pub qos: ResolvedQos,
     pub env_caps: bool,
@@ -43,13 +49,49 @@ pub struct SpawnSpec<'a> {
     pub set_env: &'a BTreeMap<String, String>,
 }
 
+/// Return the Linux `CPUQuota` cap (`Some(effective_cpus)`) when the job's CPU budget is positive
+/// and below its execution ceiling (from `assigned_cpus` or `caller_ceiling`, capped at
+/// `host_total_cpus`).
+pub fn compute_cpu_quota_cpus(
+    effective_cpus: u32,
+    host_total_cpus: u32,
+    assigned_cpus: &[u32],
+    caller_ceiling: &[u32],
+) -> Option<u32> {
+    let host_cap = host_total_cpus.max(1);
+    let ceiling = if !assigned_cpus.is_empty() {
+        (assigned_cpus.len() as u32).min(host_cap)
+    } else if !caller_ceiling.is_empty() {
+        (caller_ceiling.len() as u32).min(host_cap)
+    } else {
+        host_cap
+    };
+    (effective_cpus > 0 && effective_cpus < ceiling).then_some(effective_cpus)
+}
+
 pub fn collect_process_env() -> BTreeMap<String, String> {
     // Drop inherited thread caps when submitting from inside another job so the new job's
-    // own CPU budget applies instead of clamping to the parent's cap.
+    // CPU budget applies instead of clamping to the parent's cap. Also strip
+    // `RATION_JOB_SOCKET` and absolutize relative coordination paths against the submitter's cwd.
     let strip_thread_caps = config::env_is_truthy("RATION_HELD");
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| !strip_thread_caps || !THREAD_ENV_VARS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            k.as_str() != "RATION_JOB_SOCKET"
+                && (!strip_thread_caps || !THREAD_ENV_VARS.contains(&k.as_str()))
+        })
+        .map(|(k, v)| {
+            if COORDINATION_PATH_ENV_VARS.contains(&k.as_str())
+                && !v.trim().is_empty()
+                && Path::new(v.trim()).is_relative()
+            {
+                let abs = config::absolutize_path(PathBuf::from(v.trim()));
+                if let Some(s) = abs.to_str() {
+                    return (k, s.to_string());
+                }
+            }
+            (k, v)
+        })
         .collect()
 }
 
@@ -85,16 +127,24 @@ pub fn resolve_submit_cwd(raw: Option<&str>) -> Result<String, String> {
     }
 }
 
+fn effective_path_env(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> Option<OsString> {
+    set_env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| match env {
+            Some(e) => e.get("PATH").map(OsString::from),
+            None => std::env::var_os("PATH"),
+        })
+}
+
 fn resolve_bash(
     env: Option<&BTreeMap<String, String>>,
     set_env: &BTreeMap<String, String>,
 ) -> String {
-    let path_val = set_env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| env.and_then(|e| e.get("PATH").map(OsString::from)))
-        .or_else(|| std::env::var_os("PATH"));
-    if let Some(paths) = path_val {
+    if let Some(paths) = effective_path_env(env, set_env) {
         for dir in std::env::split_paths(&paths) {
             if dir.as_os_str().is_empty() {
                 continue;
@@ -219,8 +269,17 @@ pub fn validate_cwd(dir: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn command_exists(prog: &str, cwd: Option<&Path>, set_env: &BTreeMap<String, String>) -> bool {
+    resolve_executable_path(prog, cwd, None, set_env).is_some()
+}
+
+fn resolve_executable_path(
+    prog: &str,
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
     if prog.is_empty() {
-        return false;
+        return None;
     }
     let base_dir = cwd.filter(|d| !d.as_os_str().is_empty()).map(expand_tilde);
     let resolve_rel = |p: &Path| -> PathBuf {
@@ -237,15 +296,11 @@ pub fn command_exists(prog: &str, cwd: Option<&Path>, set_env: &BTreeMap<String,
         } else {
             resolve_rel(p)
         };
-        return sys::is_executable(&cand);
+        return sys::is_executable(&cand).then_some(cand);
     }
 
-    let path_val = set_env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    let path_val = match path_val {
-        Some(v) if v.is_empty() => return false,
+    let path_val = match effective_path_env(env, set_env) {
+        Some(v) if v.is_empty() => return None,
         Some(v) => v,
         None => OsString::from("/usr/bin:/bin"),
     };
@@ -259,10 +314,10 @@ pub fn command_exists(prog: &str, cwd: Option<&Path>, set_env: &BTreeMap<String,
             dir.join(prog)
         };
         if sys::is_executable(&cand) {
-            return true;
+            return Some(cand);
         }
     }
-    false
+    None
 }
 
 const COORDINATION_PATH_ENV_VARS: &[&str] = &[
@@ -304,10 +359,73 @@ fn apply_cwd_and_coordination_paths(
     Ok(())
 }
 
-fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command> {
+pub struct PreparedCommand {
+    cmd: Command,
+    systemd_scope_unit: Option<String>,
+    warning: Option<String>,
+}
+
+impl PreparedCommand {
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+}
+
+pub struct SpawnedManaged {
+    pub child: Child,
+    pub systemd_scope_unit: Option<String>,
+}
+
+fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<PreparedCommand> {
     let (inner_prog, inner_args) =
         resolve_program_and_args(spec.argv, spec.shell, spec.env, spec.set_env)?;
-    let (mut cmd, min_nice) = wrap_with_qos(spec.qos, &inner_prog, &inner_args)?;
+    let mut quota_wrap = None;
+    let mut warning = None;
+    if let Some(quota_cpus) = spec.cpu_quota_cpus
+        && let Some(resolved_prog) =
+            resolve_executable_path(&inner_prog, spec.cwd, spec.env, spec.set_env)
+    {
+        // Resolve to an absolute path before checking for `$` (without `canonicalize()`, to keep
+        // symlink argv[0] intact) so `--expand-environment=no` also covers `$` from `--cwd` or
+        // `PATH`.
+        let abs_prog = config::absolutize_path(resolved_prog);
+        let prog_arg = abs_prog
+            .to_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| inner_prog.clone());
+        let cpu_quota_enabled =
+            config::resolve_cpu_quota_enabled(spec.env, spec.set_env, spec.cpu_quota_default);
+        let low_priority = spec.qos != ResolvedQos::None;
+        match sys::systemd_cpu_quota_prefix(
+            quota_cpus,
+            cpu_quota_enabled,
+            low_priority,
+            spec.env,
+            spec.set_env,
+            &inner_prog,
+            &prog_arg,
+            &inner_args,
+        ) {
+            sys::SystemdQuotaOutcome::Wrap(wrap) => {
+                quota_wrap = Some((wrap, prog_arg));
+            }
+            sys::SystemdQuotaOutcome::Skip => {}
+            sys::SystemdQuotaOutcome::Unavailable(reason) => {
+                warning = Some(format!("{quota_cpus}-CPU limit is not enforced ({reason})"));
+            }
+        }
+    }
+    let (mut cmd, min_nice, systemd_scope_unit) = if let Some((wrap, prog_arg)) = quota_wrap {
+        let (first, rest) = wrap.argv.split_first().unwrap();
+        let mut all_args = rest.to_vec();
+        all_args.push(prog_arg);
+        all_args.extend(inner_args.iter().cloned());
+        let (c, nice) = wrap_with_qos(spec.qos, first, &all_args)?;
+        (c, nice, Some(wrap.unit_name))
+    } else {
+        let (c, nice) = wrap_with_qos(spec.qos, &inner_prog, &inner_args)?;
+        (c, nice, None)
+    };
 
     // The program is looked up in the job's PATH, since exec searches the child's environment.
     if let Some(env) = spec.env {
@@ -318,10 +436,21 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     // Never leak internal control vars or stale parent job vars into child commands.
     cmd.env_remove("RATION_SHIM_PID");
     cmd.env_remove("RATION_SHIM_DEPTH");
+    cmd.env_remove("RATION_JOB_SOCKET");
     cmd.env_remove("RATION_CPU_LIST");
     cmd.env_remove("RATION_MEM_MB");
     cmd.env_remove("RATION_BYPASS");
     cmd.env_remove("RATION_REMOTE_HOST");
+
+    // When launching an independent foreground job from inside an outer `ration` job (e.g.
+    // targeting a separate daemon or after stale `RATION_HELD`), drop inherited thread caps so
+    // the new job's CPU budget applies instead of clamping to the parent job's cap.
+    let strip_inherited_thread_caps = spec.env.is_none() && config::env_is_truthy("RATION_HELD");
+    if strip_inherited_thread_caps {
+        for &var in THREAD_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
 
     apply_cwd_and_coordination_paths(&mut cmd, spec.cwd, spec.env, spec.set_env)?;
     cmd.envs(spec.set_env);
@@ -329,6 +458,9 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     if let Some(job_id) = spec.job_id {
         cmd.env("RATION_HELD", "1");
         cmd.env("RATION_JOB_ID", job_id.to_string());
+        if let Some(sock) = spec.daemon_socket {
+            cmd.env("RATION_JOB_SOCKET", sock);
+        }
     } else {
         cmd.env_remove("RATION_HELD");
         cmd.env_remove("RATION_JOB_ID");
@@ -344,7 +476,9 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     let ration_cpus = if spec.effective_cpus > 0 {
         spec.effective_cpus
     } else if !spec.assigned_cpus.is_empty() {
-        spec.assigned_cpus.len() as u32
+        (spec.assigned_cpus.len() as u32)
+            .min(spec.host_total_cpus.max(1))
+            .max(1)
     } else {
         spec.host_total_cpus
     };
@@ -359,10 +493,13 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
         cmd.env("RATION_MEM_MB", spec.mem_mb.to_string());
     }
 
+    let assigned_is_subset = !spec.assigned_cpus.is_empty()
+        && ((spec.assigned_cpus.len() as u32) < spec.host_total_cpus
+            || spec.effective_cpus < spec.assigned_cpus.len() as u32);
     let apply_thread_caps = spec.env_caps
         && spec.effective_cpus > 0
         && (spec.explicit_cpu_cap
-            || !spec.assigned_cpus.is_empty()
+            || assigned_is_subset
             || spec.effective_cpus < spec.host_total_cpus);
 
     if apply_thread_caps {
@@ -374,6 +511,7 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
             }
             let existing = match spec.env {
                 Some(env) => env.get(var).cloned(),
+                None if strip_inherited_thread_caps => None,
                 None => std::env::var(var).ok(),
             };
             let target = existing
@@ -385,7 +523,11 @@ fn build_command(spec: &SpawnSpec<'_>, new_session: bool) -> io::Result<Command>
     }
 
     sys::configure_child_process(&mut cmd, new_session, spec.assigned_cpus, min_nice);
-    Ok(cmd)
+    Ok(PreparedCommand {
+        cmd,
+        systemd_scope_unit,
+        warning,
+    })
 }
 
 fn wrap_with_qos(
@@ -414,8 +556,14 @@ fn wrap_with_qos(
     Ok((c, min_nice))
 }
 
-pub fn run_foreground<F, E>(
-    spec: &SpawnSpec<'_>,
+pub fn prepare_foreground(spec: &SpawnSpec<'_>) -> io::Result<PreparedCommand> {
+    build_command(spec, false)
+}
+
+pub fn run_prepared_foreground<F, E>(
+    prepared: PreparedCommand,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
     on_spawn: F,
     on_child_exited: E,
 ) -> io::Result<i32>
@@ -423,8 +571,14 @@ where
     F: FnOnce(u32, Option<u64>, Option<u32>),
     E: FnOnce(),
 {
-    let cmd = build_command(spec, false)?;
-    run_foreground_cmd(cmd, on_spawn, on_child_exited)
+    run_foreground_cmd(
+        prepared.cmd,
+        prepared.systemd_scope_unit,
+        env,
+        set_env,
+        on_spawn,
+        on_child_exited,
+    )
 }
 
 /// Run a nested foreground command in the caller's process group without modifying inherited
@@ -458,7 +612,14 @@ pub fn run_foreground_nested(
     Ok(code)
 }
 
-fn run_foreground_cmd<F, E>(mut cmd: Command, on_spawn: F, on_child_exited: E) -> io::Result<i32>
+fn run_foreground_cmd<F, E>(
+    mut cmd: Command,
+    systemd_scope_unit: Option<String>,
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    on_spawn: F,
+    on_child_exited: E,
+) -> io::Result<i32>
 where
     F: FnOnce(u32, Option<u64>, Option<u32>),
     E: FnOnce(),
@@ -517,12 +678,18 @@ where
         }
     }
 
+    let received_sig = ForegroundSignalGuard::received_signal();
+    if let Some(unit) = systemd_scope_unit.as_deref() {
+        let stop_if_empty = received_sig.is_some() || tty_killed || status.signal().is_some();
+        sys::finish_systemd_scope_best_effort(unit, stop_if_empty, env, set_env);
+    }
+
     drop(tty);
     drop(guard);
 
     let code = status_to_code(status);
 
-    if let Some(sig) = ForegroundSignalGuard::received_signal()
+    if let Some(sig) = received_sig
         && code == 0
     {
         return Ok(128 + sig);
@@ -533,20 +700,33 @@ where
     Ok(code)
 }
 
-pub fn spawn_managed(
-    spec: &SpawnSpec<'_>,
+pub fn prepare_managed(spec: &SpawnSpec<'_>) -> io::Result<PreparedCommand> {
+    build_command(spec, true)
+}
+
+pub fn spawn_prepared_managed(
+    mut prepared: PreparedCommand,
     stdout_path: &Path,
     stderr_path: &Path,
-) -> io::Result<Child> {
+    stderr_preamble: Option<&str>,
+) -> io::Result<SpawnedManaged> {
     let out_file = sys::create_private_file(stdout_path, false)?;
-    let err_file = sys::create_private_file(stderr_path, false)?;
+    let mut err_file = sys::create_private_file(stderr_path, false)?;
+    if let Some(msg) = stderr_preamble {
+        let _ = err_file.write_all(msg.as_bytes());
+    }
 
-    let mut cmd = build_command(spec, true)?;
-    cmd.stdin(Stdio::null())
+    prepared
+        .cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
 
-    cmd.spawn()
+    let child = prepared.cmd.spawn()?;
+    Ok(SpawnedManaged {
+        child,
+        systemd_scope_unit: prepared.systemd_scope_unit,
+    })
 }
 
 pub fn status_to_code(status: ExitStatus) -> i32 {

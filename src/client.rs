@@ -312,6 +312,8 @@ fn spawn_daemon(cfg: &EffectiveConfig) -> Result<(Child, u64), String> {
     cmd.args(["daemon", "--spawned-under-lock"])
         .current_dir(daemon_cwd)
         .env_remove("RATION_HELD")
+        .env_remove("RATION_JOB_ID")
+        .env_remove("RATION_JOB_SOCKET")
         .env_remove("RATION_BYPASS")
         .env_remove("RATION_SHIM_PID")
         .env_remove("RATION_SHIM_DEPTH")
@@ -372,7 +374,8 @@ fn with_admin_token(cfg: &EffectiveConfig, req: &Request) -> Request {
 }
 
 /// Return local daemon status without auto-starting a daemon. When no daemon is running,
-/// returns an offline snapshot with `daemon_pid == 0` and read-only persisted recent history.
+/// returns an offline snapshot with `daemon_pid == 0`, live `host_load`, and read-only recent
+/// history.
 pub fn status_local_no_autostart(
     cfg: &EffectiveConfig,
     timeout: Option<Duration>,
@@ -384,32 +387,51 @@ pub fn status_local_no_autostart(
         ));
     }
     match send_local_if_running_with_timeout(cfg, &Request::Status {}, timeout)? {
-        Some(Response::Status(snap)) => Ok(snap),
+        Some(Response::Status(mut snap)) => {
+            // Probe foreground limits from this process and submitted limits from the daemon's
+            // cgroup using the caller's environment.
+            let fg_quota = sys::cpu_quota_status(cfg.cpu_quota, None);
+            let submit_quota = if snap.daemon_pid > 0 && snap.allow_submit {
+                let daemon_quota = sys::cpu_quota_status(cfg.cpu_quota, Some(snap.daemon_pid));
+                (daemon_quota != fg_quota).then_some(daemon_quota).flatten()
+            } else {
+                None
+            };
+            snap.cpu_quota = fg_quota;
+            snap.submit_cpu_quota = submit_quota;
+            Ok(snap)
+        }
         Some(Response::Error { message }) => Err(message),
         Some(_) => Err("unexpected response from daemon".to_string()),
-        None => Ok(StatusSnapshot {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            daemon_pid: 0,
-            hostname: sys::hostname(),
-            home: Some(config::home_dir().display().to_string()),
-            allow_submit: cfg.allow_submit,
-            paused: false,
-            uptime_secs: 0,
-            idle_secs: cfg.idle_secs,
-            max_cpus: cfg.max_cpus,
-            default_cpus: cfg.default_cpus,
-            used_cpus: 0,
-            max_mem_mb: cfg.max_mem_mb,
-            used_mem_mb: 0,
-            cpu_pool: cfg.cpu_pool_spec.clone(),
-            held_locks: Vec::new(),
-            exclusive_active: None,
-            shared_qos: cfg.shared_qos,
-            hardware: cfg.hardware.clone(),
-            running: Vec::new(),
-            queued: Vec::new(),
-            recent: crate::daemon::load_recent_readonly(&cfg.logs_dir),
-        }),
+        None => {
+            let host_load = crate::load::sample_host_load(&cfg.cpu_pool_ids);
+            Ok(StatusSnapshot {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                daemon_pid: 0,
+                hostname: sys::hostname(),
+                home: Some(config::home_dir().display().to_string()),
+                allow_submit: cfg.allow_submit,
+                paused: false,
+                uptime_secs: 0,
+                idle_secs: cfg.idle_secs,
+                max_cpus: cfg.max_cpus,
+                default_cpus: cfg.default_cpus,
+                used_cpus: 0,
+                max_mem_mb: cfg.max_mem_mb,
+                used_mem_mb: 0,
+                cpu_pool: cfg.cpu_pool_spec.clone(),
+                cpu_quota: sys::cpu_quota_status(cfg.cpu_quota, None),
+                submit_cpu_quota: None,
+                held_locks: Vec::new(),
+                exclusive_active: None,
+                shared_qos: cfg.shared_qos,
+                hardware: cfg.hardware.clone(),
+                host_load,
+                running: Vec::new(),
+                queued: Vec::new(),
+                recent: crate::daemon::load_recent_readonly(&cfg.logs_dir),
+            })
+        }
     }
 }
 
@@ -494,8 +516,23 @@ pub fn is_local_host(host: Option<&str>) -> bool {
     matches!(host, None | Some("local"))
 }
 
-pub fn current_outer_job_id() -> Option<JobId> {
-    if !config::env_is_truthy("RATION_HELD") {
+fn outer_job_matches_daemon(cfg: &EffectiveConfig) -> bool {
+    let Some(origin_sock) = std::env::var_os("RATION_JOB_SOCKET") else {
+        return true;
+    };
+    if origin_sock.is_empty() {
+        return true;
+    }
+    let origin_path = Path::new(&origin_sock);
+    origin_path == cfg.socket_path
+        || sys::file_id(origin_path)
+            .ok()
+            .zip(sys::file_id(&cfg.socket_path).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+pub fn current_outer_job_id_for(cfg: &EffectiveConfig) -> Option<JobId> {
+    if !config::env_is_truthy("RATION_HELD") || !outer_job_matches_daemon(cfg) {
         return None;
     }
     config::env_non_empty("RATION_JOB_ID").and_then(|s| s.parse::<JobId>().ok())
@@ -1375,10 +1412,10 @@ impl OuterJob {
 /// Return the active enclosing job when `RATION_HELD` is set, or an unknown outer job when
 /// `RATION_JOB_ID` is absent or the daemon check errors.
 pub fn inside_live_job(cfg: &EffectiveConfig) -> Option<OuterJob> {
-    if !config::env_is_truthy("RATION_HELD") {
+    if !config::env_is_truthy("RATION_HELD") || !outer_job_matches_daemon(cfg) {
         return None;
     }
-    let Some(job_id) = current_outer_job_id() else {
+    let Some(job_id) = current_outer_job_id_for(cfg) else {
         return Some(OuterJob::unknown());
     };
     let req = Request::Wait {
@@ -1539,6 +1576,13 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         time_limit_secs: opts.time_limit_secs,
     };
 
+    if !cfg.config_errors.is_empty() {
+        return Err(format!(
+            "invalid configuration: {}",
+            cfg.config_errors.join("; ")
+        ));
+    }
+
     let can_fallback = !opts.mode.is_exclusive()
         && opts.locks.is_empty()
         && opts.after.is_empty()
@@ -1568,13 +1612,27 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         Some(n) => n > 0,
                         None => cfg.default_cpus.is_some_and(|d| d > 0),
                     };
+                    let assigned_cpus = cfg.cpu_pool_ids.as_slice();
+                    #[cfg(target_os = "linux")]
+                    let fallback_ceiling = sys::detect_allowed_cpus();
+                    #[cfg(not(target_os = "linux"))]
+                    let fallback_ceiling: Vec<u32> = Vec::new();
+                    let cpu_quota_cpus = runner::compute_cpu_quota_cpus(
+                        effective_cpus,
+                        cfg.hardware.total_cpus,
+                        assigned_cpus,
+                        &fallback_ceiling,
+                    );
                     let spec = SpawnSpec {
                         job_id: None,
+                        daemon_socket: None,
                         mode: opts.mode,
                         effective_cpus,
                         explicit_cpu_cap,
                         host_total_cpus: cfg.hardware.total_cpus,
-                        assigned_cpus: &[],
+                        assigned_cpus,
+                        cpu_quota_cpus,
+                        cpu_quota_default: cfg.cpu_quota_file,
                         mem_mb: opts.mem_mb,
                         qos: config::ResolvedQos::None,
                         env_caps: opts.env_caps,
@@ -1584,8 +1642,25 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         env: None,
                         set_env: &opts.set_env,
                     };
+                    let res = runner::prepare_foreground(&spec).and_then(|prepared| {
+                        if !opts.quiet
+                            && let Some(w) = prepared.warning()
+                        {
+                            sys::write_stderr_best_effort(
+                                &format!("[ration] warning: {w}\n"),
+                                None,
+                            );
+                        }
+                        runner::run_prepared_foreground(
+                            prepared,
+                            spec.env,
+                            spec.set_env,
+                            |_, _, _| {},
+                            || {},
+                        )
+                    });
                     return finish_direct(
-                        runner::run_foreground(&spec, |_, _, _| {}, || {}),
+                        res,
                         opts.argv.first().map(String::as_str),
                         opts.shell.is_some(),
                     );
@@ -1639,7 +1714,12 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                             .as_deref()
                             .map(|w| format!(" (waiting on {w})"))
                             .unwrap_or_default();
-                        eprintln!("[ration] error: gave up after {secs}s in the queue{why}");
+                        drop(reader);
+                        drop(stream);
+                        sys::write_stderr_best_effort(
+                            &format!("[ration] error: gave up after {secs}s in the queue{why}\n"),
+                            None,
+                        );
                         return Ok(124);
                     }
                     Err(e) => return Err(e.into_string()),
@@ -1659,7 +1739,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                         .as_deref()
                         .map(|w| format!(", waiting on {w}"))
                         .unwrap_or_default();
-                    eprintln!("[ration] queued #{job_id} (pos {position}{why})");
+                    sys::write_stderr_best_effort(
+                        &format!("[ration] queued #{job_id} (pos {position}{why})\n"),
+                        Some(stream.as_raw_fd()),
+                    );
                 }
             }
             Response::Granted {
@@ -1673,7 +1756,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
             }
             Response::Cancelled { job_id, reason } => {
                 if !opts.quiet {
-                    eprintln!("[ration] job #{job_id} cancelled: {reason}");
+                    sys::write_stderr_best_effort(
+                        &format!("[ration] job #{job_id} cancelled: {reason}\n"),
+                        None,
+                    );
                 }
                 return Ok(130);
             }
@@ -1686,21 +1772,70 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         && let Mode::Shared { cpus: Some(n) } | Mode::Exclusive { cpus: Some(n) } = opts.mode
         && effective_cpus < n
     {
-        eprintln!("[ration] requested {n} CPUs, granted {effective_cpus}");
+        sys::write_stderr_best_effort(
+            &format!("[ration] requested {n} CPUs, granted {effective_cpus}\n"),
+            Some(stream.as_raw_fd()),
+        );
     }
 
-    // Check the lease socket right before spawn so a cancel after grant aborts cleanly.
+    // Check for cancellation before exclusive load sampling so a cancelled lease aborts
+    // immediately.
     if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
         return Ok(130);
     }
 
+    // Never widen beyond the caller's kernel-allowed CPU affinity mask.
+    #[cfg(target_os = "linux")]
+    let caller_ceiling = sys::detect_allowed_cpus();
+    #[cfg(not(target_os = "linux"))]
+    let caller_ceiling: Vec<u32> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let assigned_cpus = if !assigned_cpus.is_empty() {
+        match constrain_assigned_cpus_for_caller(assigned_cpus, &caller_ceiling) {
+            Ok(cpus) => cpus,
+            Err(msg) => {
+                let _ = write_request(&mut stream, &Request::Release { exit_code: None });
+                return Err(msg);
+            }
+        }
+    } else {
+        assigned_cpus
+    };
+
+    if !opts.quiet && opts.mode.is_exclusive() {
+        let warning = crate::load::sample_host_load(&assigned_cpus)
+            .as_ref()
+            .and_then(crate::load::external_busy_warning);
+        if let Some(w) = warning {
+            sys::write_stderr_best_effort(
+                &format!("[ration] warning: {w}\n"),
+                Some(stream.as_raw_fd()),
+            );
+        }
+    }
+
+    // Check before command preparation so a cancel arriving during sampling skips quota preflight.
+    if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+        return Ok(130);
+    }
+
+    let cpu_quota_cpus = runner::compute_cpu_quota_cpus(
+        effective_cpus,
+        cfg.hardware.total_cpus,
+        &assigned_cpus,
+        &caller_ceiling,
+    );
+
     let spec = SpawnSpec {
         job_id: Some(job_id),
+        daemon_socket: Some(&cfg.socket_path),
         mode: opts.mode,
         effective_cpus,
         explicit_cpu_cap,
         host_total_cpus: cfg.hardware.total_cpus,
         assigned_cpus: &assigned_cpus,
+        cpu_quota_cpus,
+        cpu_quota_default: cfg.cpu_quota_file,
         mem_mb: opts.mem_mb,
         qos: granted_qos,
         env_caps: opts.env_caps,
@@ -1710,6 +1845,47 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
         env: None,
         set_env: &opts.set_env,
     };
+
+    // Prepare command (including systemd quota preflight) before the final cancel check so a
+    // cancel or forced daemon stop arriving during preflight aborts without spawning.
+    let prepared = match runner::prepare_foreground(&spec) {
+        Ok(p) => p,
+        Err(e) => {
+            if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+                return Ok(130);
+            }
+            if write_request(
+                &mut stream,
+                &Request::Release {
+                    exit_code: Some(127),
+                },
+            )
+            .is_err()
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            eprintln!(
+                "[ration] error: {}",
+                runner::format_spawn_error(
+                    opts.argv.first().map(String::as_str),
+                    opts.shell.is_some(),
+                    &e,
+                )
+            );
+            return Ok(127);
+        }
+    };
+    if lease_cancelled_before_spawn(&stream, &mut reader, opts.quiet) {
+        return Ok(130);
+    }
+    if !opts.quiet
+        && let Some(w) = prepared.warning()
+    {
+        sys::write_stderr_best_effort(
+            &format!("[ration] warning: {w}\n"),
+            Some(stream.as_raw_fd()),
+        );
+    }
 
     #[derive(Default)]
     struct LeaseWatchState {
@@ -1778,8 +1954,10 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
             st = cv.wait(st).unwrap();
         }
     };
-    let run_res = runner::run_foreground(
-        &spec,
+    let run_res = runner::run_prepared_foreground(
+        prepared,
+        spec.env,
+        spec.set_env,
         |child_pid, child_start_time, child_sid| {
             {
                 let (lock, cv) = &*watch_state;
@@ -1798,14 +1976,6 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
     let code = match run_res {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "[ration] error: {}",
-                runner::format_spawn_error(
-                    opts.argv.first().map(String::as_str),
-                    opts.shell.is_some(),
-                    &e,
-                )
-            );
             if write_request(
                 &mut stream,
                 &Request::Release {
@@ -1817,6 +1987,14 @@ pub fn run_local_foreground(cfg: &EffectiveConfig, opts: &RunOptions) -> Result<
                 let _ = stream.shutdown(Shutdown::Both);
             }
             let _ = lease_reader.join();
+            eprintln!(
+                "[ration] error: {}",
+                runner::format_spawn_error(
+                    opts.argv.first().map(String::as_str),
+                    opts.shell.is_some(),
+                    &e,
+                )
+            );
             return Ok(127);
         }
     };
@@ -1867,7 +2045,7 @@ pub fn follow_local(
     // Exit quietly with 141 (128 + SIGPIPE) if stdout's reader closes while the job is quiet.
     watch_stdout_hup_with(|| std::process::exit(141));
 
-    let waiter = current_outer_job_id();
+    let waiter = current_outer_job_id_for(cfg);
 
     let req = Request::Follow {
         job_id,
@@ -2011,12 +2189,17 @@ fn lease_cancelled_before_spawn(
         rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
     };
     if ready {
-        if let Ok(Response::Cancelled { job_id, reason }) = read_response(reader) {
-            if !quiet {
-                eprintln!("[ration] job #{job_id} cancelled: {reason}");
-            }
-        } else if !quiet {
-            eprintln!("[ration] lease cancelled before command start");
+        // The daemon sends only `Response::Cancelled` (or closes the socket) on an active lease
+        // before spawn. Shut down the lease socket first so the daemon releases slots immediately
+        // even if stderr is slow or backpressured.
+        let msg = if let Ok(Response::Cancelled { job_id, reason }) = read_response(reader) {
+            format!("[ration] job #{job_id} cancelled: {reason}\n")
+        } else {
+            "[ration] lease cancelled before command start\n".to_string()
+        };
+        let _ = stream.shutdown(Shutdown::Both);
+        if !quiet {
+            sys::write_stderr_best_effort(&msg, None);
         }
         return true;
     }
@@ -2234,6 +2417,34 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Client-side affinity guard: never widen a foreground job beyond `caller_ceiling`.
+/// Fails closed when a non-empty grant is disjoint from `caller_ceiling`.
+#[cfg(any(target_os = "linux", test))]
+fn constrain_assigned_cpus_for_caller(
+    assigned: Vec<u32>,
+    caller_ceiling: &[u32],
+) -> Result<Vec<u32>, String> {
+    if assigned.is_empty() || caller_ceiling.is_empty() {
+        return Ok(assigned);
+    }
+    let ceiling_set: std::collections::BTreeSet<u32> = caller_ceiling.iter().copied().collect();
+    if assigned.iter().all(|c| ceiling_set.contains(c)) {
+        return Ok(assigned);
+    }
+    let inter: Vec<u32> = assigned
+        .into_iter()
+        .filter(|c| ceiling_set.contains(c))
+        .collect();
+    if !inter.is_empty() {
+        Ok(inter)
+    } else {
+        Err(format!(
+            "granted CPUs do not overlap caller CPU affinity (allowed: {})",
+            crate::cpuset::format_cpulist(caller_ceiling)
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2344,5 +2555,35 @@ mod tests {
         let msg = format_ssh_failure("devbox", "devbox", None, "sh: ration: not found");
         assert!(msg.contains("https://github.com/jzluo/rationd#install"));
         assert!(msg.contains("ration_bin"));
+    }
+
+    #[test]
+    fn deliberate_taskset_mask_is_preserved_against_wider_daemon_grant() {
+        let caller_taskset = vec![4, 5, 6, 7];
+
+        // Disjoint non-empty grant fails closed.
+        let err = constrain_assigned_cpus_for_caller(vec![14, 15], &caller_taskset).unwrap_err();
+        assert!(err.contains("do not overlap caller CPU affinity"), "{err}");
+        // Empty grant stays empty.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(Vec::new(), &caller_taskset).unwrap(),
+            Vec::<u32>::new()
+        );
+        // Subset grant inside ceiling is honored directly.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(vec![5, 6], &caller_taskset).unwrap(),
+            vec![5, 6]
+        );
+        // Wider pool grant narrows to the intersection with the caller's mask.
+        assert_eq!(
+            constrain_assigned_cpus_for_caller((0..16).collect(), &caller_taskset).unwrap(),
+            caller_taskset
+        );
+        // Full-host ceiling preserves daemon grant.
+        let host_eff: Vec<u32> = (0..16).collect();
+        assert_eq!(
+            constrain_assigned_cpus_for_caller(vec![14, 15], &host_eff).unwrap(),
+            vec![14, 15]
+        );
     }
 }

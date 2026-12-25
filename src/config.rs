@@ -86,6 +86,7 @@ struct ConfigFile {
     default_cpus: Option<u32>,
     max_mem: Option<String>,
     cpu_pool: Option<String>,
+    cpu_quota: Option<bool>,
     shared_qos: Option<SharedQos>,
     idle_secs: Option<u64>,
     allow_submit: Option<bool>,
@@ -112,6 +113,15 @@ pub struct EffectiveConfig {
     pub env_max_mem_mb: Option<u64>,
     #[serde(rename = "cpu_pool", skip_serializing_if = "Option::is_none")]
     pub cpu_pool_spec: Option<String>,
+    /// Resolved `cpu_quota` setting (false off Linux).
+    pub cpu_quota: bool,
+    /// Config-file `cpu_quota` default (ignoring `RATION_CPU_QUOTA`), used when a job does not
+    /// set `RATION_CPU_QUOTA`.
+    #[serde(skip)]
+    pub cpu_quota_file: bool,
+    /// Populated by `ration config` on Linux with the cgroup v2 CPU limit status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_cpu_quota: Option<String>,
     #[serde(skip)]
     pub cpu_pool_ids: Vec<u32>,
     #[serde(rename = "shared_qos")]
@@ -138,55 +148,43 @@ pub struct EffectiveConfig {
 
 impl EffectiveConfig {
     pub fn load() -> Self {
-        let hw = HardwareInfo::detect();
-        let allowed_cpus = sys::detect_allowed_cpus();
         let config_path = default_config_path();
         let mut config_errors = Vec::new();
         let file_cfg = load_config_file(&config_path, &mut config_errors);
 
-        let raw_cpu_pool = env_non_empty("RATION_CPU_POOL")
-            .or_else(|| file_cfg.cpu_pool.filter(|s| !s.trim().is_empty()));
-
-        let cpu_pool_ids: Vec<u32> = if cfg!(target_os = "linux") {
-            raw_cpu_pool
-                .as_deref()
-                .and_then(|spec| match cpuset::parse_cpulist(spec) {
-                    Ok(mut ids) => {
-                        if !allowed_cpus.is_empty() {
-                            let allowed_set: BTreeSet<u32> = allowed_cpus.iter().copied().collect();
-                            ids.retain(|id| allowed_set.contains(id));
-                        }
-                        if ids.is_empty() {
-                            let msg =
-                                format!("cpu_pool '{spec}' has no CPUs permitted by OS affinity");
-                            eprintln!("[ration] warning: {msg}");
-                            config_errors.push(msg);
-                            None
-                        } else {
-                            Some(ids)
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("invalid cpu_pool '{spec}': {e}");
-                        eprintln!("[ration] warning: {msg}");
-                        config_errors.push(msg);
-                        None
-                    }
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         let env_max_cpus = env_u32("RATION_MAX_CPUS");
         let explicit_max_cpus = env_max_cpus.or(file_cfg.max_cpus);
+
+        // Use `env::var` instead of `env_non_empty` so `RATION_CPU_POOL=""` overrides a
+        // file-configured `cpu_pool`.
+        let raw_cpu_pool = std::env::var("RATION_CPU_POOL").ok().or(file_cfg.cpu_pool);
+        let allowed_cpus = sys::detect_allowed_cpus();
+        let present_cpus = sys::detect_present_cpus();
+        let hw = HardwareInfo::detect_with_allowed(allowed_cpus.clone());
+
+        let cpu_pool_ids = resolve_cpu_pool_ids(
+            cfg!(target_os = "linux"),
+            raw_cpu_pool.as_deref(),
+            &allowed_cpus,
+            &present_cpus,
+            &mut config_errors,
+        );
+
+        let env_cpu_quota =
+            env_non_empty("RATION_CPU_QUOTA").and_then(|raw| match parse_bool(&raw) {
+                Some(b) => Some(b),
+                None => {
+                    eprintln!("[ration] warning: invalid RATION_CPU_QUOTA '{raw}' (ignoring)");
+                    None
+                }
+            });
+        let cpu_quota_file = file_cfg.cpu_quota.unwrap_or(true);
+        let cpu_quota = cfg!(target_os = "linux") && env_cpu_quota.unwrap_or(cpu_quota_file);
+
         let max_cpus = default_budget_cpus(&hw, cpu_pool_ids.len(), explicit_max_cpus);
 
-        let cpu_pool_spec = if cpu_pool_ids.is_empty() {
-            None
-        } else {
-            Some(cpuset::format_cpulist(&cpu_pool_ids))
-        };
+        let cpu_pool_spec =
+            (!cpu_pool_ids.is_empty()).then(|| cpuset::format_cpulist(&cpu_pool_ids));
 
         let env_max_mem_mb = env_non_empty("RATION_MAX_MEM").and_then(|s| match parse_mem_mb(&s) {
             Ok(mb) => Some(mb),
@@ -286,6 +284,9 @@ impl EffectiveConfig {
             max_mem_mb,
             env_max_mem_mb,
             cpu_pool_spec,
+            cpu_quota,
+            cpu_quota_file,
+            effective_cpu_quota: None,
             cpu_pool_ids,
             shared_qos_setting,
             shared_qos,
@@ -342,6 +343,63 @@ pub fn default_budget_cpus(hw: &HardwareInfo, pool_len: usize, override_cpus: Op
             .unwrap_or_else(|| pool_u32.min(hw_cpus))
     } else {
         override_cpus.map(|m| m.max(1)).unwrap_or(hw_cpus)
+    }
+}
+
+fn resolve_cpu_pool_ids(
+    is_linux: bool,
+    raw_cpu_pool: Option<&str>,
+    allowed_cpus: &[u32],
+    present_cpus: &[u32],
+    config_errors: &mut Vec<String>,
+) -> Vec<u32> {
+    if !is_linux {
+        return Vec::new();
+    }
+    let Some(raw_spec) = raw_cpu_pool else {
+        return Vec::new();
+    };
+    let spec = raw_spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("off") {
+        return Vec::new();
+    }
+    match cpuset::parse_cpulist(spec) {
+        Ok(mut ids) => {
+            if !present_cpus.is_empty() {
+                let present_set: BTreeSet<u32> = present_cpus.iter().copied().collect();
+                let invalid: Vec<u32> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !present_set.contains(id))
+                    .collect();
+                if !invalid.is_empty() {
+                    let msg = format!(
+                        "cpu_pool '{spec}' contains CPUs not present on host ({})",
+                        cpuset::format_cpulist(&invalid)
+                    );
+                    eprintln!("[ration] warning: {msg}");
+                    config_errors.push(msg);
+                    return Vec::new();
+                }
+            }
+            if !allowed_cpus.is_empty() {
+                let allowed_set: BTreeSet<u32> = allowed_cpus.iter().copied().collect();
+                ids.retain(|id| allowed_set.contains(id));
+            }
+            if ids.is_empty() {
+                let msg = format!("cpu_pool '{spec}' has no CPUs permitted by OS affinity");
+                eprintln!("[ration] warning: {msg}");
+                config_errors.push(msg);
+                return Vec::new();
+            }
+            ids
+        }
+        Err(e) => {
+            let msg = format!("invalid cpu_pool '{spec}': {e}");
+            eprintln!("[ration] warning: {msg}");
+            config_errors.push(msg);
+            Vec::new()
+        }
     }
 }
 
@@ -707,12 +765,29 @@ pub(crate) fn env_duration_secs(name: &str) -> Option<u64> {
     }
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
-    match raw.to_ascii_lowercase().as_str() {
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Resolve whether Linux CPU limits are enabled for a job: `RATION_CPU_QUOTA` from `--env`, then
+/// from the job's environment, then `config_default`.
+pub(crate) fn resolve_cpu_quota_enabled(
+    env: Option<&BTreeMap<String, String>>,
+    set_env: &BTreeMap<String, String>,
+    config_default: bool,
+) -> bool {
+    const KEY: &str = "RATION_CPU_QUOTA";
+    let raw = set_env.get(KEY).cloned().or_else(|| match env {
+        Some(env) => env.get(KEY).cloned(),
+        None => std::env::var(KEY).ok(),
+    });
+    raw.as_deref()
+        .and_then(parse_bool)
+        .unwrap_or(config_default)
 }
 
 pub(crate) fn env_is_truthy(name: &str) -> bool {
@@ -1173,5 +1248,70 @@ mod tests {
         assert_eq!(fs::read_to_string(&bad).unwrap(), "{not valid json");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpu_pool_is_opt_in_on_linux_and_validates_explicit_lists() {
+        let allowed = vec![8, 9, 10, 11, 8];
+        let present: Vec<u32> = (0..16).collect();
+
+        // Default (unset) and opt-out tokens leave cpu_pool unpinned on Linux without errors.
+        let mut errs = Vec::new();
+        assert_eq!(
+            resolve_cpu_pool_ids(true, None, &allowed, &present, &mut errs),
+            Vec::<u32>::new()
+        );
+        for opt_out in ["none", "NONE", " off ", "", "   "] {
+            assert_eq!(
+                resolve_cpu_pool_ids(true, Some(opt_out), &allowed, &present, &mut errs),
+                Vec::<u32>::new(),
+                "expected opt-out for '{opt_out}'"
+            );
+        }
+        assert!(errs.is_empty());
+
+        // "auto" fails like any other invalid CPU list.
+        assert_eq!(
+            resolve_cpu_pool_ids(true, Some("auto"), &allowed, &present, &mut errs),
+            Vec::<u32>::new()
+        );
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("invalid cpu_pool 'auto'"));
+
+        // Non-Linux (macOS) always keeps cpu_pool empty without errors.
+        let mut mac_errs = Vec::new();
+        for raw in [None, Some("auto"), Some("0-7")] {
+            assert_eq!(
+                resolve_cpu_pool_ids(false, raw, &allowed, &present, &mut mac_errs),
+                Vec::<u32>::new()
+            );
+        }
+        assert!(mac_errs.is_empty());
+
+        // Explicit cpulist intersects with allowed_cpus, errors when none are allowed, and rejects
+        // any out-of-range CPU even in partially valid lists (`"8,999"`).
+        let mut exp_errs = Vec::new();
+        assert_eq!(
+            resolve_cpu_pool_ids(true, Some("0-9"), &allowed, &present, &mut exp_errs),
+            vec![8, 9]
+        );
+        assert!(exp_errs.is_empty());
+        assert_eq!(
+            resolve_cpu_pool_ids(true, Some("0-3"), &allowed, &present, &mut exp_errs),
+            Vec::<u32>::new()
+        );
+        assert_eq!(exp_errs.len(), 1);
+        assert!(exp_errs[0].contains("no CPUs permitted by OS affinity"));
+        assert_eq!(
+            resolve_cpu_pool_ids(true, Some("8,999"), &allowed, &present, &mut exp_errs),
+            Vec::<u32>::new()
+        );
+        assert_eq!(exp_errs.len(), 2);
+        assert!(exp_errs[1].contains("999"));
+        assert_eq!(
+            resolve_cpu_pool_ids(true, Some("999"), &allowed, &present, &mut exp_errs),
+            Vec::<u32>::new()
+        );
+        assert_eq!(exp_errs.len(), 3);
     }
 }

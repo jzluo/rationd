@@ -1560,3 +1560,147 @@ exit $?"#,
     drop(cont_guard);
     assert!(local_child.wait().unwrap().success());
 }
+
+#[test]
+fn v020_remote_status_without_host_load_renders_cleanly_in_status_and_watch() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("v020-remote");
+    let remote_state = TestEnv::new("v020-remote-r");
+    let bin_root = ExecDir::new("mock-v020-ssh");
+
+    let fake_v020_bin = bin_root.0.join("ration-v020");
+    let v020_script = r#"#!/bin/sh
+V020_RESP='{"type":"status","version":"0.2.0","daemon_pid":4242,"hostname":"v020-host","home":"/home/alice","allow_submit":true,"paused":false,"uptime_secs":120,"idle_secs":600,"max_cpus":16,"used_cpus":0,"max_mem_mb":65536,"used_mem_mb":0,"cpu_pool":"0-15","exclusive_active":null,"shared_qos":"nice","hardware":{"os":"linux","arch":"x86_64","total_cpus":64,"numa_nodes":2,"total_mem_mb":262144},"running":[],"queued":[],"recent":[]}'
+if [ "$1" = "_rpc" ] && [ "$2" = "--persistent" ]; then
+    printf '\nration-rpc-v1\n'
+    while IFS= read -r _line; do
+        printf '%s\n' "$V020_RESP"
+    done
+    exit 0
+fi
+IFS= read -r _line
+printf '\n%s\n' "$V020_RESP"
+"#;
+    std::fs::write(&fake_v020_bin, v020_script).unwrap();
+    std::fs::set_permissions(&fake_v020_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_path = write_mock_ssh(
+        &bin_root.0,
+        &remote_state,
+        r#"exec /bin/sh -c "exec $remote_cmd""#,
+    );
+    let cfg_json = serde_json::json!({
+        "hosts": {
+            "v020-box": {
+                "ssh_target": "v020-host",
+                "ration_bin": fake_v020_bin.display().to_string(),
+            }
+        }
+    });
+    std::fs::write(
+        env.dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. One-shot `ration status -H v020-box` renders a v0.2.0 snapshot without a load line.
+    let status_out = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "-H", "v020-box"])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_text.contains("v020-box")
+            && status_text.contains("idle")
+            && status_text.contains("CPU 0/16")
+            && status_text
+                .contains("64 cores (2 NUMA nodes), 256G RAM, pool 0-15, v0.2.0, up 2m00s"),
+        "unexpected v0.2.0 status output:\n{status_text}"
+    );
+    assert!(
+        !status_text.contains("host load:") && !status_text.contains("container load:"),
+        "v0.2.0 status without host_load must not emit a load line:\n{status_text}"
+    );
+
+    // 2. JSON output omits `host_load` for v0.2.0 remote snapshots.
+    let json_out = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "-H", "v020-box", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let snap: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(snap["version"], "0.2.0");
+    assert_eq!(snap["daemon_pid"], 4242);
+    assert!(snap.get("host_load").is_none(), "snap={snap}");
+
+    // 3. Non-TTY watch mode renders v0.2.0 remote frames without extra load lines.
+    let mut piped = env
+        .cmd()
+        .env("PATH", &mock_path)
+        .args(["status", "-H", "v020-box", "-w", "0.2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = piped.stdout.take().unwrap();
+    let mut captured = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.matches("v020-box").count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "v0.2.0 watch did not emit 2 frames; output={captured:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+            let mut buf = [0u8; 4096];
+            let n = stdout.read(&mut buf).unwrap();
+            assert!(n > 0, "v0.2.0 watch closed early; output={captured:?}");
+            captured.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    drop(stdout);
+    let status = wait_child_bounded(&mut piped, Duration::from_secs(5), "v0.2.0 watch exit");
+    assert!(
+        status.code() == Some(141) || status.success(),
+        "unexpected v0.2.0 watch exit: {status:?}"
+    );
+    assert!(
+        captured.contains("v0.2.0")
+            && !captured.contains("host load:")
+            && !captured.contains("container load:"),
+        "v0.2.0 watch output unexpected:\n{captured}"
+    );
+
+    // 4. TTY watch mode also renders v0.2.0 and exits on `q`.
+    let pty_script = format!(
+        "stty rows 24 cols 100; '{}' status -H v020-box -w 0.2; echo code=$?",
+        env.bin.display()
+    );
+    let (mut child, mut pty) = Pty::spawn(
+        env.cmd_for("/bin/sh")
+            .env("PATH", &mock_path)
+            .env("TERM", "xterm-256color")
+            .args(["-c", &pty_script]),
+    );
+    pty.expect("v020-box");
+    pty.expect("v0.2.0");
+    pty.send("q");
+    pty.expect("code=0");
+    assert!(child.wait().unwrap().success());
+}
